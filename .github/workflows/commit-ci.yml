@@ -2,7 +2,7 @@ name: commit ci
 on:
   push:
     branches:
-      - '*'
+      - master
 jobs:
   build:
     runs-on: macos-26

@@ -1,0 +1,174 @@
+name: Governance risk
+on:
+  push:
+    branches: ['**']
+permissions:
+  contents: read
+  pull-requests: read
+jobs:
+  risk:
+    name: agov-risk
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the full range without running project code
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+        shell: bash
+        run: |
+          node --input-type=commonjs <<'AGOV_GATE'
+          function covers(rule, path) {
+            return rule === '*' || rule === path || (rule.endsWith('/') && path.startsWith(rule))
+          }
+          function businessRisk(path, policy, rules, special = false) {
+            const fold = value => value.normalize('NFC').toLowerCase()
+            const name = fold(path)
+            const parts = name.split('/')
+            const restricted = paths => paths.some(value => {
+              const rule = fold(value)
+              return covers(rule, name) || special && rule === name + '/'
+            })
+            return {
+              forbidden: restricted(policy.forbidden) || parts.some(part =>
+                rules.credentials.includes(part) || rules.suffixes.some(ext => part.endsWith(ext)) ||
+                part.startsWith('.env.') && !rules.examples.includes(part)),
+              sensitive: restricted(policy.sensitive) ||
+                rules.names.some(value => parts.includes(fold(value))),
+            }
+          }
+          function validGitName(name, portable = true) {
+            return name && !(portable && name.includes(':')) &&
+              !/[\\\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(portable ? name : name.replaceAll('\u200d', '')) &&
+              name.split('/').every(part => part && !/[. ]$/.test(part) && !/^(\.git|git~1)$/i.test(part))
+          }
+          function historyInput(rows, base, tip, read, validate) {
+            const net = new Set(), paths = new Set(), special = new Set()
+            function invalid() {
+              throw Object.assign(new Error('Unexpected Git raw diff record'), { code: 'GIT_READ' })
+            }
+            function diff(batch, visit) {
+              if (!batch.length) return
+              const fields = read(['diff-tree', '-r', '--raw', '--no-abbrev', '--no-renames', '--no-ext-diff',
+                '--no-textconv', '--ignore-submodules=none', '--no-color', '--no-relative', '-z', '--no-commit-id',
+                '--root', '-m', '--stdin'], batch.join('\n') + '\n').split('\0')
+              if (fields.pop() !== '') invalid()
+              for (let i = 0; i < fields.length; i += 2) {
+                if (!/^:\d{6} \d{6} [0-9a-f]+ [0-9a-f]+ [ADMT]$/.test(fields[i]) || !fields[i + 1]) invalid()
+                visit(fields[i + 1], fields[i])
+              }
+            }
+            function add(name, row, portable = false) {
+              validate(name, portable)
+              paths.add(name)
+              if (!/^:(000000|100644|100755) (000000|100644|100755) /.test(row)) special.add(name)
+            }
+            // Incomparable baseline ancestors can contribute disjoint changes. Only
+            // exclude an inherited change when all changed versions agree and the
+            // merge kept that exact version. Count dropped changes and all conflicts.
+            function imported(commit, roots) {
+              const fork = read(['merge-base', '--all', '--octopus', ...roots], undefined, true).trim()
+              if (!fork || fork.includes('\n')) return false
+              const versions = new Map()
+              diff(roots.map(id => id + ' ' + fork), (name, row) => {
+                if (!versions.has(name)) versions.set(name, new Set())
+                versions.get(name).add(row)
+              })
+              diff([commit + ' ' + fork], (name, row) => {
+                const prior = versions.get(name)
+                if (prior?.size === 1 && prior.has(row)) versions.delete(name)
+                else add(name, row)
+              })
+              for (const [name, records] of versions) for (const row of records) add(name, row)
+              return true
+            }
+            // Walk parents before children. Prefer a parent carrying all the latest
+            // baseline ancestors. Where no common fork is provable, compare all parents.
+            const anchors = new Map(), batch = []
+            for (const row of rows) {
+              const [commit, ...parents] = row.split(' ')
+              const origins = parents.map(id => anchors.get(id) ?? [id])
+              if (parents.length < 2) {
+                anchors.set(commit, origins[0] ?? [])
+                batch.push(commit)
+                continue
+              }
+              const distinct = [...new Set(origins.flat())]
+              const roots = distinct.includes(base) ? [base] : distinct.length < 2 ? distinct :
+                read(['merge-base', '--independent', ...distinct]).trim().split('\n')
+              anchors.set(commit, roots)
+              const index = origins.findIndex(ids => roots.every(id => ids.includes(id)))
+              if (index >= 0) batch.push(commit + ' ' + parents[index])
+              else if (!imported(commit, roots)) batch.push(commit)
+            }
+            diff(batch, add)
+            diff([tip + ' ' + base], (name, row) => {
+              if (!paths.size) invalid()
+              net.add(name)
+              add(name, row, true)
+            })
+            return { paths: [...paths].sort(), net: [...net].sort(), special: [...special].sort() }
+          }
+          function gate({ branch, scope, repository, repoId, ownerId, policy }) {
+            const { execFileSync } = require('node:child_process')
+            const { GITHUB_SHA: tip, GITHUB_REF: ref, BEFORE: before } = process.env
+            const run = (args, input, allowOne) => {
+              try {
+                return new TextDecoder('utf-8', { fatal: true }).decode(
+                  execFileSync('git', args, { input, maxBuffer: 8 * 1024 ** 2 }))
+              } catch (error) {
+                if (allowOne && error.status === 1 && !error.stderr?.length) return ''
+                throw error
+              }
+            }
+            const git = (...args) => run(args)
+            const onTarget = ref === 'refs/heads/' + branch
+            const base = onTarget ? before : git('rev-parse', '--verify', 'refs/remotes/origin/' + branch).trim()
+            const oid = sha => /^(?!0+$)[0-9a-f]{40}$/.test(sha)
+            if (!ref.startsWith('refs/heads/') || !oid(base) || !oid(tip) || base === tip ||
+                git('rev-parse', 'HEAD').trim() !== tip || git('rev-parse', '--is-shallow-repository').trim() !== 'false') {
+              throw Error('Expected complete history for the pushed branch and an exact base and head')
+            }
+            git('merge-base', '--is-ancestor', base, tip)
+            const commits = git('rev-list', '--parents', '--reverse', '--topo-order', base + '..' + tip, '--').trim().split('\n')
+            const { paths, net, special } = historyInput(commits, base, tip, run, (name, portable) => {
+              if (!validGitName(name, portable)) throw Error('Ambiguous path')
+            })
+            if (!net.length || special.length) throw Error('Empty diff or special path')
+            let elevated = false
+            for (const path of paths) {
+              const risk = businessRisk(path, policy, policy.controls)
+              if (risk.forbidden) throw Error('Forbidden path')
+              if (!scope.some(rule => covers(rule, path)) || risk.sensitive) elevated = true
+            }
+            // Target pushes include the initial installation. They check the landed
+            // range, never grant approval or stand in for the PR head check.
+            if (onTarget || !elevated) return
+            const read = path => {
+              const rows = JSON.parse(execFileSync('gh', ['api', '--hostname', 'github.com',
+                '-H', 'X-GitHub-Api-Version: 2026-03-10', '--method', 'GET',
+                'repos/' + repository + '/' + path + '&per_page=100'], { timeout: 15000 }))
+              if (!Array.isArray(rows) || rows.length >= 100) throw Error('Incomplete owner review evidence')
+              return rows
+            }
+            const source = ref.slice('refs/heads/'.length)
+            const head = encodeURIComponent(repository.split('/')[0] + ':' + source)
+            const pulls = read('pulls?state=open&base=' + encodeURIComponent(branch) + '&head=' + head)
+            const [pr] = pulls
+            if (pulls.length !== 1 || pr?.base?.repo?.id !== repoId || pr.base.ref !== branch || pr.base.sha !== base ||
+                pr.state !== 'open' || pr.head?.repo?.id !== repoId || pr.head.ref !== source || pr.head.sha !== tip ||
+                !Number.isSafeInteger(pr.user?.id) || pr.user.id === ownerId ||
+                !Number.isSafeInteger(pr.number)) throw Error('Expected one open pull request on this revision')
+            const reviews = read('pulls/' + pr.number + '/reviews?page=1')
+            if (!reviews.every(r => Number.isSafeInteger(r?.user?.id))) throw Error('Incomplete owner review evidence')
+            const review = reviews.findLast(r =>
+              r.user.id === ownerId && !['COMMENTED', 'PENDING'].includes(r.state))
+            if (review?.user.type !== 'User' || review.state !== 'APPROVED' || review.commit_id !== tip ||
+                review.author_association !== 'OWNER') throw Error('Owner approval required on this head')
+          }
+          gate({"branch":"master","scope":["*"],"repository":"Habit130/squirrel","repoId":1310809493,"ownerId":266606626,"policy":{"sensitive":["Makefile","action-build.sh","action-changelog.sh","action-install.sh","data/luna_pinyin.custom.yaml","package/","resources/Squirrel.entitlements","scripts/postinstall","scripts/smoke.sh","sources/InputArchive.swift","sources/InputArchive/","sources/InputArchiveEngine.swift","sources/InputArchiveOwnedPage.swift","sources/InputArchiveProducer.swift","sources/InputArchiveTerminals.swift","sources/InputArchiveTiming.swift"],"forbidden":[],"controls":{"names":[".github",".gitlab",".gitlab-ci.yml",".circleci",".travis.yml","Jenkinsfile","azure-pipelines.yml",".agov",".agents",".claude",".codex",".opencode",".agent","AGENTS.md","AGENTS.override.md","CLAUDE.md","GEMINI.md","CODEOWNERS",".gitmodules",".gitattributes",".husky",".githooks",".pre-commit-config.yaml"],"credentials":[".env",".npmrc",".netrc",".pypirc",".git-credentials",".aws",".ssh",".gnupg",".kube",".secrets","credential","credential.json","credential.yml","credential.yaml","credential.toml","credential.ini","credential.xml","credential.txt","credentials","credentials.json","credentials.yml","credentials.yaml","credentials.toml","credentials.ini","credentials.xml","credentials.txt","secret","secret.json","secret.yml","secret.yaml","secret.toml","secret.ini","secret.xml","secret.txt","secrets","secrets.json","secrets.yml","secrets.yaml","secrets.toml","secrets.ini","secrets.xml","secrets.txt","id_rsa","id_ed25519","id_ecdsa","id_dsa"],"suffixes":[".pem",".key",".p12",".pfx",".jks",".kdbx",".keystore"],"examples":[".env.example",".env.sample",".env.template"]}}})
+          AGOV_GATE

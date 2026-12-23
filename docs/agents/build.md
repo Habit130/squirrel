@@ -108,8 +108,9 @@ Common targets:
 - `make install` / `make install-debug` / `make install-release`: install into `/Library/Input Methods`
 - `make clean` / `make clean-deps` / `make clean-package`: remove the corresponding generated artifacts
 
-The Squirrel Xcode project has no unit-test target. Delivery and review are defined by
-`docs/agents/builder.md` and `docs/agents/review.md`; the ticket names its Verification.
+The Squirrel Xcode project has no unit-test target. `scripts/smoke.sh --probes` compiles and runs
+the isolated frontend seam probes, and `scripts/smoke.sh --contracts` runs the checks that need no
+build. `agov` runs both locally as required checks. List a new probe in `probes/smoke.list`.
 Frontend changes require `swiftlint`, a full build, and the post-build Periphery scan:
 
 ```sh
@@ -121,10 +122,9 @@ Use `.agents/skills/squirrel-input-method-architecture/SKILL.md` for the behavio
 
 For librime source changes, use `make -C librime test` or `make -C librime test-debug` as required by the ticket. A separately delivered plugin follows its own repository's test rules in addition to the Squirrel integration path specified by its ticket.
 
-For governance/docs-only work with `sources/` unchanged, use the structural Verification
-named by the ticket. App builds, SwiftLint and Periphery are not automatic prerequisites for
-that path. Preserve separately observed command failures as facts rather than weakening the
-ticket's Verification or repairing product code in a governance delivery.
+For docs-only work with `sources/` unchanged, app builds, SwiftLint and Periphery are not local
+prerequisites; CI still runs them. Report a command failure as observed instead of weakening the
+check.
 
 ## CI and Actions secrets
 
@@ -135,22 +135,22 @@ and package flags), and Periphery. After packaging they rerun the recipe check w
 `--require-installed`. The release workflow substitutes `./action-build.sh archive` and
 creates draft tag releases; its upstream-only nightly condition is not active in this fork.
 
-`pull request ci` runs on every PR without a path filter, and its job's reported name is
-`build`: this is the repository's confirmed required check. The push-only `commit ci` and
-`release ci` also name their job `build`; they are not additional every-PR checks. The
-default-branch push-triggered CI run is the post-merge smoke check.
+The required checks on `master` are `build` and `agov-risk`. `pull request ci` reports `build` on
+every PR, without a path filter, and `commit ci` reports it on every `master` push, which is the
+post-merge smoke check. `release ci` also runs on `master` pushes and tags, and names its job
+`release`: `agov` stops when one commit carries two checks with the same required name.
 
-The generated governance workflows are separate: `governance-gate` judges default-branch PRs
-from the default branch's trusted checkout, and `merge-watch` records misses after pushes or
-completed default-branch workflow runs. The owner script adds the model's governance check
-when habit applies the approved GitHub target state after merge; Merge watch is not required.
+`agov-risk` runs on every branch push. It reads the pushed range without running project code, and
+passes a sensitive change only with habit's approval on that head. It rejects every submodule
+pointer or symbolic link change, even an approved one. `agov template` generates its
+workflow and `.github/CODEOWNERS`; regenerate both together with the `agov` policy, never by hand.
 
 There are no referenced custom Actions secrets to provision. The built-in credential is
 issued automatically by GitHub for each job, never supplied as a value by an agent:
 
 | Name | Purpose | Issuing service |
 | --- | --- | --- |
-| `GITHUB_TOKEN` / `github.token` | Draft release publishing; the governance gate's head check run; Merge watch's issue records and evidence reads, within each workflow's declared permissions | GitHub Actions |
+| `GITHUB_TOKEN` / `github.token` | Draft release publishing, and the risk gate's read-only PR and review lookups, within each workflow's declared permissions | GitHub Actions |
 
 Optional local signing/notarization uses `DEV_ID` to select Apple Developer certificates and
 a preconfigured keychain profile. No current workflow references an Actions secret for it.
@@ -174,7 +174,7 @@ The scan requirement is unchanged: the same `.periphery.yml` and the same `perip
 
 Deferred limitation: Homebrew marks the core formula deprecated because the upstream repository is archived, and it is scheduled for disablement on 2027-08-12. Replacing Periphery, or otherwise acquiring it after that date, is follow-up work outside #208.
 
-## Command evidence from Initialize (#206)
+## Command evidence from November 2026 (#206)
 
 Commands were run in an owned temporary worktree at
 `25dcef379ce6954a2a4274560c9ec85bb13ed999`, not in the original checkout or live deployment.
@@ -215,4 +215,4 @@ No product code, Makefile, existing CI configuration or dependency pin was chang
 command pass. No machine-level software installation, live input-method installation,
 permission-changing target, notary credential storage or real-input capture was run.
 Failures above remain separate product, dependency or environment work, not options to
-silently repair during governance initialization.
+silently repair along the way.
