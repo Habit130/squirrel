@@ -1,0 +1,5 @@
+app_retarget AppRetarget
+cli_build_status CLIBuildStatus
+composition_finalization CompositionFinalization
+modifier_physical_keys ModifierPhysicalKeys -framework AppKit -framework Carbon
+paging_hit_paths PagingHitPaths -framework CoreGraphics

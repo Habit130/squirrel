@@ -20,16 +20,13 @@ package/*.xml
 .*.swp
 .DS_Store
 /installation.yaml
-docs/orchestration/execution-prompts/*
-!docs/orchestration/execution-prompts/README.md
 
 # Machine-specific agent context.
 .local/*
 !.local/README.md
 
-# Frozen owner-machine session handoffs.
+# Local handoff files still used by open tickets.
 docs/orchestration/handoffs/*.md
-!docs/orchestration/handoffs/README.md
 
 # Delivery evidence root for the AC-203 timing observations.
 .local-work/
