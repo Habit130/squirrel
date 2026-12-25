@@ -4,33 +4,30 @@ Repository instructions for every coding agent and harness.
 
 ## Governance (`agov`)
 
-`agov` governs this repository. habit delegates repository-wide business work, PR creation and
-squash merge, behind the `agov-risk` gate and the product check `build`. The registration, policy
-and journal live outside the repository; Git holds no governance state.
+habit delegates repository-wide business work, PR creation and squash merge through `agov`,
+subject to `agov-risk` and `build`. Governance state stays outside Git.
 
-- Discussion, research and review are read-only. To implement or resume work, run
-  `agov inspect --json` in the registered main checkout first. Check the program, the delegation
-  and the existing goals, and continue an existing goal instead of opening a duplicate.
-- Start new work from the latest `origin/master` with `agov start --intent "<original request>"`.
-  Check a file you are unsure about with `agov inspect --path <file> --json`.
-- Commit on a `<type>/<kebab-slug>` branch and run `agov verify --json`. Confirm that `gh` acts as
-  the development account Habit098, then push the branch. Follow the delivery with
-  `agov deliver --json`, adding `--file <PR JSON outside the repository>` to create the PR, and
-  `--goal <id>` when several goals are open.
-- On `review_required`, organize independent read-only blind reviews that inherit nothing from the
-  implementation conversation. Decide how many by the change's risk; each `clear` covers the whole
-  change. Give a reviewer only the `packet` and read-only repository access. Never review your own
-  work, answer for a reviewer or edit the feedback. Save the raw feedback JSON outside the
-  repository and rerun the command with `--feedback <file>` for each.
-- Push a branch only once it has its own commit, and after a CI failure push a new commit instead of
-  rerunning `build`: `agov` stops when a commit carries two checks with the same name.
-- Fix blocking findings and CI failures on the same goal until `status` is `accepted`,
-  `receipt.current` is true and `receipt.head` is the accepted commit. A receipt is not product
-  sign-off, a release or live enablement.
-- Decide yourself whether to work in parallel. Parallel writers use their own worktree or clone;
-  the registered checkout delivers one branch at a time. Delegating never widens authorization.
-- When the registration or an authorization can't be verified, or rules conflict, pause that action
-  and ask habit. Never register, reconfigure, switch versions or work around governance on your own.
+- Discussion, research and review are read-only. First run `agov inspect --json` in the registered
+  checkout for implementation or handoff. Verify the program and delegation. Resume the existing
+  goal or use `agov start --intent "<request>"` from the latest `origin/master` for new work.
+- Check uncertain paths with `agov inspect --path <file> --json`. Commit on a `<type>/<kebab-slug>`
+  branch. Before an authorized push, check scope with `agov inspect --json`, confirm the branch
+  has its own commit and verify `gh` acts as Habit098. Fix CI failures in a new commit. Rerunning
+  `build` creates duplicate checks that block delivery.
+- Use `agov deliver --json` for independent review and all required local checks. Add `--file`
+  with a PR JSON file outside the repository for creation and `--goal <id>` for multiple goals.
+- On `review_required`, arrange independent blind reviews by risk. Provide only the `packet` and
+  read-only repository access, with no implementation context or other reviewers’ opinions.
+  Each `clear` covers the entire change. Follow the tool’s guidance for follow-up reviews.
+  Wait for an ongoing review of the same `requestDigest`.
+  Never self-review, answer for reviewers or edit replies. Verify origin and digest. Save raw
+  replies outside the repository and return them together with one `--feedback <file>` each.
+- Fix blockers on the same goal until `status` is `accepted`, `receipt.current` is true and
+  `receipt.head` matches the accepted commit. Product sign-off, release and activation are separate.
+- Parallel writers use separate worktrees or clones. Deliver one branch at a time from the
+  registered checkout. Delegation never widens authorization.
+- If registration or authority is unclear or rules conflict, pause that action and ask habit.
+  Never register, reconfigure, switch versions or bypass governance on your own.
 
 ### Sensitive changes
 
@@ -58,10 +55,13 @@ schema patch, entitlements, private input recording, and `scripts/smoke.sh`.
 
 ## Verification
 
-`agov` runs `scripts/smoke.sh --probes` and `scripts/smoke.sh --contracts` locally. CI's `build`
-runs lint, the packaging checks, the full build and Periphery. Neither covers live input: follow the
-manual checklist in the architecture skill, and report what stays unverified. Build paths and CI
-details are in `docs/agents/build.md`.
+For early feedback after committing, use `agov verify --check frontend-probes` for frontend
+behavior or `agov verify --check contracts` for pins, recipes and public contracts. Expand
+for cross-cutting changes or unexplained failures. Reviewers check specific risks without
+routinely rerunning the suite. Delivery runs any remaining checks through `scripts/smoke.sh`.
+
+Follow `docs/agents/build.md` for build requirements. CI runs lint, packaging, a full build and
+Periphery. For live input, follow the architecture skill's manual checklist. Report gaps.
 
 ## Product and repository boundaries
 
