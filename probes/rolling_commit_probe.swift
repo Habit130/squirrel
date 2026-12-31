@@ -194,6 +194,21 @@ enum RollingCommitProbe {
     precondition(resolve("1 15", at: source, markedRange: NSRange(location: 11, length: 3),
                          now: 31.25, signal: .inputDrained) == .ignore, "moved before delivery")
     precondition(!state.matches("1 15", at: source))
+    for extending in [false, true] {
+      var duplicate = RollingCommit()
+      for time in [1.0, 1.1] {
+        duplicate.cancel()
+        duplicate.letter(at: time)
+      }
+      precondition(duplicate.request("1 31", at: source, markedRange: marked, canExtend: extending, after: duplicate.generation))
+      func receive(_ range: NSRange, _ signal: RollingCommit.Signal) -> RollingCommit.Decision {
+        duplicate.resolve("1 31", at: source, markedRange: range, now: 1.11, signal: signal)
+      }
+      precondition(receive(marked, .ready) == (extending ? .refine : .drainInput))
+      precondition(receive(NSRange(location: 11, length: 3), .ready) == .ignore)
+      precondition(!duplicate.matches("1 31", at: source), "a duplicate observed a moved mark")
+      precondition(receive(marked, extending ? .refined : .inputDrained) == .ignore)
+    }
     letter(31.3)
     request("1 16")
     precondition(result("1 16", 31.31) == .refine)

@@ -51,7 +51,7 @@ final class SquirrelInputController: IMKInputController {
     guard let event, NSApp.squirrelAppDelegate.acceptsInput else { return false }
     let outer = beginAction("key_handler", timestamp: event.timestamp)
     defer { finishAction(outer) }
-    beginRollingEvent()
+    beginRollingEvent(for: sender)
     InputArchiveEngine.shared.notePendingOperation(archiveOperation(for: event))
     let modifiers = event.modifierFlags
 
@@ -66,7 +66,6 @@ final class SquirrelInputController: IMKInputController {
     }
 
     let generation = rollingCommit.generation
-    self.client ?= sender as? IMKTextInput
     guard applyClientAppOptions() else { return false }
 
     switch event.type {
@@ -192,9 +191,7 @@ final class SquirrelInputController: IMKInputController {
 
   override func activateServer(_ sender: Any!) {
     guard NSApp.squirrelAppDelegate.acceptsInput else { return }
-    beginRollingEvent()
-    presentationRevision &+= 1
-    self.client ?= sender as? IMKTextInput
+    beginRollingEvent(for: sender)
     guard applyClientAppOptions() else { return }
     var keyboardLayout = NSApp.squirrelAppDelegate.config?.getString("keyboard_layout") ?? ""
     if keyboardLayout == "last" || keyboardLayout == "" {
@@ -209,7 +206,6 @@ final class SquirrelInputController: IMKInputController {
       client?.overrideKeyboard(withKeyboardNamed: keyboardLayout)
       guard stillActive(target) else { return }
     }
-    preedit = ""
     if session != 0 {
       let state = rimeAPI.get_option(session, "ascii_mode")
       let label = rimeAPI.get_state_label_abbreviated(session, "ascii_mode", state, true).asString
@@ -393,6 +389,12 @@ final class SquirrelInputController: IMKInputController {
 }
 
 extension SquirrelInputController {
+  private func retirePresentation() {
+    presentationRevision &+= 1
+    preedit = ""
+    if let panel = NSApp.squirrelAppDelegate.panel, panel.inputController === self { panel.hide() }
+  }
+
   // periphery:ignore
   func archiveSelectSchema(_ schema: String) -> Bool {
     guard session != 0 else { return false }
@@ -467,7 +469,14 @@ extension SquirrelInputController {
 extension SquirrelInputController {
   // IMK can activate a second controller before deactivating the first.
   // Even a shortcut that never draws a new panel transfers input focus.
-  private func beginRollingEvent() {
+  private func beginRollingEvent(for sender: Any?) {
+    // IMK may activate the same client during any of its own calls. It
+    // cancels the read but leaves a key or display in progress intact.
+    let incoming = (sender as? IMKTextInput) ?? client
+    if Self.activeController !== self || incoming !== client {
+      retirePresentation()
+    }
+    client = incoming
     if Self.activeController !== self {
       if let previous = Self.observationController, previous !== self {
         previous.parkedObservation = previous.insertion == nil ? ObservationOwner() : nil
@@ -573,11 +582,15 @@ extension SquirrelInputController {
     guard session == sessionId, rollingCommit.awaits(ticket, for: sessionId) else { return }
     let destination = rollingDestination(for: ticket)
     guard rollingCommit.validate(ticket, for: sessionId, at: destination), let destination, let client else { return }
-    let marked = client.markedRange()
     let bundle = client.bundleIdentifier()
     let target = AppRetarget.resolveApp(bundleIdentifier: bundle, currentApp: currentApp, nextUnknownIndex: Self.unknownAppCnt)
     let current = target.appChanged ? nil : rollingDestination(for: ticket)
     guard rollingCommit.validate(ticket, for: sessionId, at: current) else { return }
+    // Make the mark the last client query. Even looking up the application
+    // can synchronously move a selection without changing its length.
+    let marked = client.markedRange()
+    let checked = rollingDestination(for: ticket)
+    guard rollingCommit.validate(ticket, for: sessionId, at: checked) else { return }
     switch rollingCommit.resolve(ticket, at: destination, markedRange: marked, now: received, signal: signal) {
     case .ignore:
       return
@@ -851,20 +864,24 @@ private extension SquirrelInputController {
   func applyClientAppOptions() -> Bool {
     // Query only once on the event path, including session recreation.
     // The remote client may have transferred focus or shut down Rime.
-    let target = presentation
+    var target = presentation
     let incomingBundle = client?.bundleIdentifier()
-    guard stillActive(target) else { return false }
     let identity = AppRetarget.resolveApp(
       bundleIdentifier: incomingBundle,
       currentApp: currentApp,
       nextUnknownIndex: Self.unknownAppCnt
     )
+    // The first key can itself trigger activation. Accept the initial
+    // application name only when both calls identified the same target.
+    if target.application.isEmpty && !identity.appChanged { target.application = identity.name }
+    guard stillActive(target) else { return false }
     if !identity.appChanged, appliedAppOptions != nil, session != 0 {
       currentApp = identity.name
       Self.unknownAppCnt = identity.nextUnknownIndex
       return true
     }
     if identity.appChanged && ownsObservation {
+      if !currentApp.isEmpty { retirePresentation() }
       InputArchiveEngine.shared.noteContinuityCut("retarget")
     }
     let incoming = NSApp.squirrelAppDelegate.config?.getAppOptions(identity.name) ?? [:]
@@ -1034,18 +1051,10 @@ private extension SquirrelInputController {
       // replace the composition or finalize Rime. Exclusion of an unseen
       // prefix must survive a later return to ordinary input.
       InputArchiveEngine.shared.observe(InputArchiveSnapshot(
-        schemaId: status.schema,
-        preedit: preedit,
-        candidates: candidates,
-        comments: comments,
-        highlighted: highlightedIndex,
-        page: page,
-        lastPage: lastPage,
-        caretUTF16: caretPos.utf16Offset(in: preedit),
-        inputLength: preedit.utf8.count,
-        application: currentApp,
-        clientPresent: client != nil,
-        operation: ""
+        schemaId: status.schema, preedit: preedit, candidates: candidates, comments: comments,
+        highlighted: highlightedIndex, page: page, lastPage: lastPage,
+        caretUTF16: caretPos.utf16Offset(in: preedit), inputLength: preedit.utf8.count,
+        application: currentApp, clientPresent: client != nil, operation: ""
       ))
 
       // A client can trigger global cleanup in setMarkedText or attributes.
@@ -1096,18 +1105,9 @@ private extension SquirrelInputController {
       // No context remains after this key. Clear the panel now, but do not wait
       // for window-server removal; deactivation still hides immediately.
       InputArchiveEngine.shared.observe(InputArchiveSnapshot(
-        schemaId: status.schema,
-        preedit: "",
-        candidates: [],
-        comments: [],
-        highlighted: 0,
-        page: 0,
-        lastPage: true,
-        caretUTF16: 0,
-        inputLength: 0,
-        application: currentApp,
-        clientPresent: client != nil,
-        operation: ""
+        schemaId: status.schema, preedit: "", candidates: [], comments: [],
+        highlighted: 0, page: 0, lastPage: true, caretUTF16: 0, inputLength: 0,
+        application: currentApp, clientPresent: client != nil, operation: ""
       ))
       hidePalettes(immediately: false)
     }

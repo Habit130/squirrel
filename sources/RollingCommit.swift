@@ -12,7 +12,7 @@ struct CompositionPresentation: Equatable {
   let revision: UInt
   let session: UInt
   let client: ObjectIdentifier?
-  let application: String
+  var application: String
 }
 
 /// A prefix can be inserted while the engine still owns part of the same
@@ -181,10 +181,15 @@ struct RollingCommit {
   // keystrokes must not make the next key look like a fresh session.
   mutating func resolve(_ ticket: String, at destination: Destination, markedRange: NSRange,
                         now: TimeInterval, signal: Signal) -> Decision {
-    guard var request = pending, matches(ticket, at: destination),
-          request.expected == signal else { return .ignore }
+    guard var request = pending, matches(ticket, at: destination) else { return .ignore }
+    // A duplicate can still reveal that the mark moved. Once observed,
+    // that change cancels the whole request even if the mark later returns.
+    guard request.marked == markedRange else {
+      cancel()
+      return .ignore
+    }
+    guard request.expected == signal else { return .ignore }
     pending = nil
-    guard request.marked == markedRange else { return .ignore }
     if signal == .inputDrained { return .finish }
     // Cadence selects useful work, never a minimum delay. A fast open
     // spelling can also prepare the next clause. The last actual read is

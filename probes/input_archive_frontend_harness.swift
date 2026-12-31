@@ -19,6 +19,7 @@ final class RecordingTextClient: NSObject, IMKTextInput {
   var markedTextBarrier: (() -> Void)?
   var insertBarrier: (() -> Void)?
   var bundleBarrier: (() -> Void)?
+  var markProvider: (() -> NSRange)?
 
   func reset() {
     inserts = []
@@ -46,7 +47,7 @@ final class RecordingTextClient: NSObject, IMKTextInput {
   }
 
   func selectedRange() -> NSRange { NSRange(location: 0, length: 0) }
-  func markedRange() -> NSRange { NSRange(location: NSNotFound, length: 0) }
+  func markedRange() -> NSRange { markProvider?() ?? NSRange(location: NSNotFound, length: 0) }
   func attributedSubstring(from range: NSRange) -> NSAttributedString! { nil }
   func characterIndex(for point: NSPoint) -> Int { 0 }
 
@@ -274,6 +275,10 @@ enum InputArchiveFrontendHarness {
     first.activateServer(client)
     type("ni")
     let letter = keyEvent(keyCode: 4, characters: "h", flags: [])
+    client.bundleBarrier = { first.activateServer(client) }
+    expect(first.handle(letter, client: client), "repeat activation interrupted an ordinary key")
+    expect(first.compositionFinalizationState(rimeAvailable: true).pendingInput == "nih", "missing key after activation")
+    sendBackspace()
     client.bundleBarrier = { second.activateServer(other) }
     expect(!first.handle(letter, client: client), "the previous window consumed a key after losing focus")
     expect(second.handle(letter, client: other), "new window rejected its first key")
@@ -301,6 +306,10 @@ enum InputArchiveFrontendHarness {
     client.insertBarrier = { first.commitComposition(client) }
     first.commitComposition(client)
     expect(client.inserts == ["ni", "ni"], "reentrant finalization duplicated or lost input")
+    #if ROLLING_READER_PROBE
+    delegate.installRimeNotificationHandler()
+    checkRollingNotifications(first)
+    #endif
   }
 
   static func bootstrap() -> Bool {

@@ -114,16 +114,16 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
     }
   }
 
+  func installRimeNotificationHandler() {
+    rimeAPI.set_notification_handler(notificationHandler, Unmanaged.passUnretained(self).toOpaque())
+  }
+
   func setupRime() {
     createDirIfNotExist(path: SquirrelApp.userDir)
     createDirIfNotExist(path: SquirrelApp.logDir)
     // Expose the log directory to librime plugins.
     setenv("RIME_LOG_DIR", SquirrelApp.logDir.path(), 1)
-    // swiftlint:disable identifier_name
-    let notification_handler: @convention(c) (UnsafeMutableRawPointer?, RimeSessionId, UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> Void = notificationHandler
-    let context_object = Unmanaged.passUnretained(self).toOpaque()
-    // swiftlint:enable identifier_name
-    rimeAPI.set_notification_handler(notification_handler, context_object)
+    installRimeNotificationHandler()
 
     var squirrelTraits = RimeTraits.rimeStructInit()
     // Fixture directories are nil in production, so this stays the daily path.
