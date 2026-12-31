@@ -15,6 +15,7 @@ final class SquirrelInputController: IMKInputController {
 
   private weak var client: IMKTextInput?
   private weak var closingClient: IMKTextInput?
+  private weak var rawDestination: IMKTextInput?
   private let rimeAPI: RimeApi_stdbool = rime_get_api_stdbool().pointee
   private var preedit: String = ""
   private var selRange: NSRange = .empty
@@ -52,6 +53,10 @@ final class SquirrelInputController: IMKInputController {
     guard let event, NSApp.squirrelAppDelegate.acceptsInput else { return false }
     let prior = beginAction("key_handler", event: event)
     defer { finishAction(prior) }
+    // A late callback from a window being finalized must not steal
+    // focus from a controller already serving a different window.
+    if Self.activeController !== self, let rawDestination,
+       sender == nil || (sender as? IMKTextInput) === rawDestination { return false }
     guard beginRollingEvent(for: sender) else { return false }
     let modifiers = event.modifierFlags
 
@@ -83,7 +88,9 @@ final class SquirrelInputController: IMKInputController {
     case .keyDown:
       guard let key = SquirrelKeycode.keyDown(event) else { return false }
       handled = processKey(key.code, modifiers: key.modifiers)
-      rimeUpdate(deleting: event.keyCode == 51 || event.keyCode == 117)
+      // A pass-through key may redraw the menu without editing the
+      // spelling. An actual commit still advances its identity.
+      rimeUpdate(refresh: !handled, deleting: event.keyCode == 51 || event.keyCode == 117)
       if RollingCommit.canRequest(handled: handled, key: key.code, modifiers: key.modifiers) {
         requestRollingCommit(after: generation, timestamp: event.timestamp)
       }
@@ -321,6 +328,9 @@ final class SquirrelInputController: IMKInputController {
 extension SquirrelInputController {
   private func retirePresentation() {
     presentationRevision &+= 1
+    // Invalidating a cache does not clear a client's floating placeholder.
+    // The next empty marked string must still reach that client.
+    selRange = .empty
     preedit = ""
     if let panel = NSApp.squirrelAppDelegate.panel, panel.inputController === self { panel.hide() }
   }
@@ -535,19 +545,23 @@ extension SquirrelInputController {
     let destination = rollingDestination(for: ticket)
     guard rollingCommit.validate(ticket, for: sessionId, at: destination), let destination, let client else { return }
     let display = presentation
-    let bundle = chord.checkingDestination { client.bundleIdentifier() }
-    guard rollingCommit.awaits(ticket, for: sessionId) else { return }
-    if display == presentation && resolvedApp(bundle).appChanged {
-      discardUnavailable(schema: currentOperationSchema())
-      return
+    func sameApplication() -> Bool {
+      let bundle = chord.checkingDestination { client.bundleIdentifier() }
+      guard rollingCommit.awaits(ticket, for: sessionId) else { return false }
+      if display == presentation && resolvedApp(bundle).appChanged {
+        discardUnavailable(schema: currentOperationSchema())
+        return false
+      }
+      let current = display == presentation ? rollingDestination(for: ticket) : nil
+      return rollingCommit.validate(ticket, for: sessionId, at: current)
     }
-    let current = display == presentation ? rollingDestination(for: ticket) : nil
-    guard rollingCommit.validate(ticket, for: sessionId, at: current) else { return }
-    // Make the mark the last client query. Even looking up the application
-    // can synchronously move a selection without changing its length.
+    // The first lookup can move the mark. The range lookup can in turn
+    // rebind an unchanged proxy. Bracket the final range with app checks.
+    guard sameApplication() else { return }
     let marked = client.markedRange()
-    let checked = rollingDestination(for: ticket)
-    guard rollingCommit.validate(ticket, for: sessionId, at: checked) else { return }
+    let checked = display == presentation ? rollingDestination(for: ticket) : nil
+    guard rollingCommit.validate(ticket, for: sessionId, at: checked),
+          signal != .inputDrained || sameApplication() else { return }
     switch rollingCommit.resolve(ticket, at: destination, markedRange: marked, now: received, signal: signal) {
     case .ignore:
       return
@@ -694,6 +708,9 @@ private extension SquirrelInputController {
   }
 
   func commitRawFinalization(_ text: String, schema: String) {
+    let previous = rawDestination
+    rawDestination = client
+    defer { rawDestination = previous }
     separateInsertion()
     if let client {
       // The same proxy may now address another app. A previous key's
@@ -987,37 +1004,21 @@ private extension SquirrelInputController {
   func processKey(_ rimeKeycode: UInt32, modifiers rimeModifiers: UInt32) -> Bool {
     publishArchiveMetadata()
     if let panel = NSApp.squirrelAppDelegate.panel {
-      if panel.linear != rimeAPI.get_option(session, "_linear") {
-        rimeAPI.set_option(session, "_linear", panel.linear)
-      }
-      if panel.vertical != rimeAPI.get_option(session, "_vertical") {
-        rimeAPI.set_option(session, "_vertical", panel.vertical)
-      }
+      rimeAPI.setLayout(session, linear: panel.linear, vertical: panel.vertical)
     }
-
     let handled = rimeAPI.process_key(session, Int32(rimeKeycode), Int32(rimeModifiers))
 
-    if !handled {
-      let isVimBackInCommandMode = rimeKeycode == XK_Escape || ((rimeModifiers & kControlMask.rawValue != 0) && (rimeKeycode == XK_c || rimeKeycode == XK_C || rimeKeycode == XK_bracketleft))
-      if isVimBackInCommandMode && rimeAPI.get_option(session, "vim_mode") &&
-          !rimeAPI.get_option(session, "ascii_mode") {
-        rimeAPI.set_option(session, "ascii_mode", true)
-      }
-    } else {
-      let isChordingKey = switch Int32(rimeKeycode) {
-      case XK_space...XK_asciitilde, XK_Control_L, XK_Control_R, XK_Alt_L, XK_Alt_R, XK_Shift_L, XK_Shift_R:
-        true
-      default:
-        false
-      }
-      if isChordingKey && rimeAPI.get_option(session, "_chord_typing") {
+    if handled {
+      if SquirrelKeycode.isChordingKey(rimeKeycode) && rimeAPI.get_option(session, "_chord_typing") {
         let duration = NSApp.squirrelAppDelegate.config?.getDouble("chord_duration") ?? 0
         chord.add(rimeKeycode, modifiers: rimeModifiers, duration: duration) { [weak self] in self?.onChordTimer($0) }
       } else if (rimeModifiers & kReleaseMask.rawValue) == 0 {
         chord.take()
       }
+    } else if SquirrelKeycode.returnsToVimCommandMode(rimeKeycode, modifiers: rimeModifiers),
+              rimeAPI.get_option(session, "vim_mode"), !rimeAPI.get_option(session, "ascii_mode") {
+      rimeAPI.set_option(session, "ascii_mode", true)
     }
-
     return handled
   }
 

@@ -44,7 +44,9 @@ enum PanelInteraction {
 final class SquirrelPanel: NSPanel {
   private let view: SquirrelView
   private let back: NSView
-  var inputController: SquirrelInputController?
+  var inputController: SquirrelInputController? {
+    didSet { if oldValue !== inputController { resetInteraction() } }
+  }
   var rollingMenu = RollingCommit.Menu.normal
 
   var position: NSRect
@@ -82,7 +84,7 @@ final class SquirrelPanel: NSPanel {
   private var scrollTime: Date = .distantPast
   private var page: Int = 0
   private var lastPage: Bool = true
-  private var pagingUp: Bool?
+  private var pressed: (candidate: Int?, caret: Int?, pageUp: Bool?)?
 
   init(position: NSRect) {
     self.position = position
@@ -145,31 +147,20 @@ final class SquirrelPanel: NSPanel {
     switch event.type {
     case .leftMouseDown:
       inputController?.cancelRollingCommit()
-      let (index, _, pagingUp) =  view.click(at: mousePosition())
-      if let pagingUp {
-        self.pagingUp = pagingUp
-      } else {
-        self.pagingUp = nil
-      }
-      if let index, index >= 0 && index < candidates.count {
+      pressed = view.click(at: mousePosition())
+      if let index = pressed?.candidate, candidates.indices.contains(index) {
         self.index = index
       }
     case .leftMouseUp:
+      let down = pressed
+      pressed = nil
+      guard let down else { break }
       let (index, preeditIndex, pagingUp) = view.click(at: mousePosition())
-
-      if let pagingUp, pagingUp == self.pagingUp {
+      if let pagingUp, pagingUp == down.pageUp {
         _ = inputController?.page(up: pagingUp)
-      } else {
-        self.pagingUp = nil
-      }
-      if let preeditIndex, preeditIndex >= 0 && preeditIndex < preedit.utf16.count {
-        if preeditIndex < caretPos {
-          _ = inputController?.moveCaret(forward: true)
-        } else if preeditIndex > caretPos {
-          _ = inputController?.moveCaret(forward: false)
-        }
-      }
-      if let index, index == self.index && index >= 0 && index < candidates.count {
+      } else if let preeditIndex, preeditIndex == down.caret, (0..<preedit.utf16.count).contains(preeditIndex) {
+        if preeditIndex != caretPos { _ = inputController?.moveCaret(forward: preeditIndex < caretPos) }
+      } else if let index, index == down.candidate, candidates.indices.contains(index) {
         _ = inputController?.selectCandidate(index)
       }
     case .mouseEntered:
@@ -179,7 +170,7 @@ final class SquirrelPanel: NSPanel {
       if cursorIndex != index {
         update(preedit: preedit, selRange: selRange, caretPos: caretPos, candidates: candidates, comments: comments, labels: labels, highlighted: index, page: page, lastPage: lastPage, update: false)
       }
-      pagingUp = nil
+      pressed = nil
     case .mouseMoved:
       let (index, _, _) = view.click(at: mousePosition())
       if let index = index, cursorIndex != index && index >= 0 && index < candidates.count {
@@ -221,10 +212,17 @@ final class SquirrelPanel: NSPanel {
     super.sendEvent(event)
   }
 
+  // A mouse release and partial scroll belong only to the menu on
+  // which they started. Hover redraws preserve that menu.
+  private func resetInteraction() {
+    pressed = nil
+    scrollDirection = .zero
+  }
+
   func hide(immediately: Bool = false) {
     rollingMenu = .normal
     firstCandidateBody = nil
-    pagingUp = nil
+    resetInteraction()
     candidates = []
     comments = []
     labels = []
@@ -250,6 +248,7 @@ final class SquirrelPanel: NSPanel {
     rollingMenu = .normal
     firstCandidateBody = nil
     if update {
+      resetInteraction()
       self.preedit = preedit
       self.selRange = selRange
       self.caretPos = caretPos
@@ -652,6 +651,7 @@ private extension SquirrelPanel {
   }
 
   func show(status message: String) {
+    resetInteraction()
     let theme = view.currentTheme
     let text = NSMutableAttributedString(string: message, attributes: theme.attrs)
     text.addAttribute(.paragraphStyle, value: theme.paragraphStyle, range: NSRange(location: 0, length: text.length))

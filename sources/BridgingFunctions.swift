@@ -13,6 +13,11 @@ protocol DataSizeable {
 }
 
 extension RimeApi_stdbool {
+  func setLayout(_ session: RimeSessionId, linear: Bool, vertical: Bool) {
+    if linear != get_option(session, "_linear") { set_option(session, "_linear", linear) }
+    if vertical != get_option(session, "_vertical") { set_option(session, "_vertical", vertical) }
+  }
+
   func currentSchema(_ session: RimeSessionId) -> String {
     var status = RimeStatus_stdbool.rimeStructInit()
     guard session != 0, get_status(session, &status) else { return "" }

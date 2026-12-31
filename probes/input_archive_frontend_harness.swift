@@ -310,12 +310,45 @@ enum InputArchiveFrontendHarness {
     checkRawDestination(first, delegate: delegate)
     checkRefreshDuringLookup(first, second, other)
     checkUntrackedFlag(first)
+    checkWindowReturn(first, second, other)
     checkChordTransfer(first, other)
     first.activateServer(client)
     #if ROLLING_READER_PROBE
     delegate.installRimeNotificationHandler()
     checkRollingNotifications(first)
     #endif
+  }
+
+  static func checkWindowReturn(_ first: SquirrelInputController, _ second: SquirrelInputController,
+                                _ other: RecordingTextClient) {
+    let original = client.bundle
+    client.bundle = "org.rime.floating"
+    for escape in [true, false] {
+      first.activateServer(client)
+      client.reset()
+      type("n")
+      expect(client.marked.last == "　", "missing floating placeholder")
+      second.activateServer(other)
+      if escape { clearComposition() } else { sendBackspace() }
+      expect(client.marked.last == "" && client.inserts.isEmpty, "a cancelled composition left a placeholder")
+    }
+    client.bundle = original
+    first.activateServer(client)
+    type("ni")
+    second.activateServer(other)
+    let letter = keyEvent(keyCode: 4, characters: "h", flags: [])
+    expect(second.handle(letter, client: other), "missing next window's input")
+    client.bundleBarrier = {
+      let flag = NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: .function, timestamp: 0,
+                                  windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "",
+                                  isARepeat: false, keyCode: 63)!
+      _ = first.handle(flag, client: client)
+    }
+    first.deactivateServer(client)
+    expect(client.inserts == ["ni"] && NSApp.squirrelAppDelegate.panel?.inputController === second,
+           "late modifier stole the next window's menu")
+    second.deactivateServer(other)
+    client.reset()
   }
 
   static func checkChordTransfer(_ first: SquirrelInputController, _ other: RecordingTextClient) {
@@ -376,12 +409,20 @@ enum InputArchiveFrontendHarness {
                                    isARepeat: false, keyCode: 63)!
       _ = first.handle(event, client: client)
     }
-    for action in ["key", "commit", "deactivate"] {
+    for (action, functionKey) in [("key", false), ("commit", false), ("deactivate", false),
+                                  ("key", true), ("commit", true), ("deactivate", true)] {
       client.reset()
       first.activateServer(client)
       flag([])
       type("ni")
-      client.bundleBarrier = { flag(.function) }
+      client.bundleBarrier = {
+        if functionKey {
+          let event = keyEvent(keyCode: 122, characters: "\u{f704}", flags: [])
+          expect(!first.handle(event, client: client), "unbound F1 was consumed")
+        } else {
+          flag(.function)
+        }
+      }
       if action == "key" {
         expect(first.handle(keyEvent(keyCode: 4, characters: "h", flags: []), client: client),
                "a modifier-only redraw interrupted the key")

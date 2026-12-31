@@ -79,6 +79,22 @@ extension InputArchiveFrontendHarness {
     client.bundleBarrier = nil
     client.reset()
     let bundle = client.bundle
+    type("nihao")
+    let rebound = first.archiveSessionProperty("rolling_commit_offer")
+    let original = client.markProvider
+    client.markProvider = {
+      if draining { client.bundle = "org.rime.changed" }
+      return original?() ?? NSRange(location: NSNotFound, length: 0)
+    }
+    spin { client.bundle != bundle }
+    client.markProvider = original
+    expect(client.bundle != bundle && client.inserts.isEmpty &&
+           first.archiveSessionProperty("rolling_commit_finish") != rebound,
+           "the same marked range in a different application received the last word")
+    expect(first.compositionFinalizationState(rimeAvailable: true).pendingInput?.isEmpty == true,
+           "changed target retained a pending last word")
+    client.bundle = bundle
+    client.reset()
     var marks = -1
     client.insertBarrier = {
       marks = client.marked.count

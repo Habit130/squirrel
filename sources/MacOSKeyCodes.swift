@@ -67,6 +67,19 @@ final class ChordReleases {
 
 struct SquirrelKeycode {
 
+  static func isChordingKey(_ code: UInt32) -> Bool {
+    switch Int32(code) {
+    case XK_space...XK_asciitilde, XK_Control_L, XK_Control_R, XK_Alt_L, XK_Alt_R, XK_Shift_L, XK_Shift_R:
+      return true
+    default:
+      return false
+    }
+  }
+
+  static func returnsToVimCommandMode(_ code: UInt32, modifiers: UInt32) -> Bool {
+    code == XK_Escape || (modifiers & kControlMask.rawValue != 0 && (code == XK_c || code == XK_C || code == XK_bracketleft))
+  }
+
   static func keyboardLayout(_ name: String?) -> String? {
     guard let name, !name.isEmpty, name != "last" else { return nil }
     if name == "default" { return "com.apple.keylayout.ABC" }

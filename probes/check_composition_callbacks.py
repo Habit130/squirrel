@@ -61,6 +61,7 @@ chord_composer:
         defaults.write("ascii_composer:\n  switch_key:\n    Shift_L: noop\n")
     with (user / "squirrel.yaml").open("a") as config:
         config.write("status_icon:\n  show: false\nshow_notifications_when: never\n")
+        config.write("app_options:\n  org.rime.floating:\n    no_inline: true\n")
     log.mkdir()
     bundle = work / "Probe.app/Contents"
     binary = bundle / "MacOS/probe"
