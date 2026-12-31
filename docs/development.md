@@ -40,11 +40,14 @@ scripts/live.py install <提交> --label 1.1.2-h2
 scripts/live.py rollback                                  # 回到上一个版本，再执行一次则换回来
 ```
 
-- 已安装的引擎、其他插件和词典保持不变，因为本机扩展可能只适配这一个引擎构建。更换引擎要先重新编译并验证扩展。
+- 已安装的引擎、其他插件和整个 `SharedSupport`（内置方案、默认配置、词典）保持不变，因为本机扩展可能只适配
+  这一个引擎构建。更换引擎要先重新编译并验证扩展。
+- `SharedSupport` 与安装包不同时，工具会逐个列出没有更新的文件。`master` 改动了内置方案或默认配置时，要另行处理。
 - 插件默认也保持不变。要一起更新时，加上 `--plugin <dylib> --plugin-commit <提交>`。
 - 用户词库、配置和选词记录不会被改动。每次安装前自动备份，登记信息和备份在
   `~/Library/Application Support/Squirrel/Releases/`。
 - 已安装的文件与登记不一致时，工具会拒绝安装。先弄清是谁改的，再用 `record` 重新登记。
+- 修改工具后运行 `/usr/bin/python3 -B scripts/live_test.py`。它还没有接入 CI。
 
 安装到本机需要 habit 同意，合并不等于安装。
 

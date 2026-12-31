@@ -7,7 +7,7 @@
   live.py record --label LABEL --commit SHA [--plugin-commit SHA] [--backup CONTENTS]
 
 `install` takes the package that CI built for a master commit. It keeps the installed engine, the
-other librime plugins and the dictionaries, because a local extension can be bound to one engine
+other librime plugins and SharedSupport (schemas, defaults, dictionaries), because a local extension can be bound to one engine
 build. The llm-rerank plugin stays too, unless --plugin replaces it. User data is never touched.
 See docs/development.md.
 """
@@ -128,6 +128,17 @@ def fetch(sha, work, cache):
     return apps[0]
 
 
+def kept_data_differences(new_app, live_app):
+    """Bundled schemas and defaults that the package would have changed."""
+    new, old = (app / "Contents/SharedSupport" for app in (new_app, live_app))
+    generated = {"build", "installation.yaml", "user.yaml"}
+    names = {p.relative_to(root) for root in (new, old) for p in root.rglob("*") if p.is_file()}
+
+    def content(path):
+        return path.read_bytes() if path.is_file() else None
+    return sorted(str(n) for n in names if n.parts[0] not in generated and content(new / n) != content(old / n))
+
+
 def use_plugin(dylib, target):
     """Copy a locally built plugin, without the search paths of its build directory."""
     shutil.copyfile(dylib, target)
@@ -206,6 +217,13 @@ class Live:
             return None, False
         return history[-1], history[-1]["tree"] == tree_hash(self.contents)
 
+    def refuse_reused_label(self, build):
+        """One label names one combination, so records before and after it stay comparable."""
+        for entry in self.history():
+            same = all(entry[key] == build.get(key) for key in ("commit", "plugin_commit"))
+            if entry["label"] == build["label"] and not same:
+                raise Refused(f"label {build['label']} already names another build")
+
     def swap(self, source, action, build):
         """Replace the app's contents, keeping the old ones. Any failure puts them back."""
         wanted = tree_hash(source)
@@ -218,7 +236,8 @@ class Live:
         # Only the app itself is writable without sudo, so both steps stay inside it.
         incoming, outgoing = self.app / "Contents.new", self.app / "Contents.old"
         if incoming.exists() or outgoing.exists():
-            raise Refused(f"an interrupted deployment left files in {self.app}")
+            raise Refused(f"an interrupted deployment left files in {self.app}: if Contents is missing, "
+                          "rename Contents.old to Contents; then remove Contents.new and Contents.old")
         try:
             clone(source, incoming)
             if tree_hash(incoming) != wanted:
@@ -252,17 +271,20 @@ class Live:
         binary = self.contents / "MacOS/Squirrel"
 
         def running():
-            return subprocess.run(["/usr/bin/pgrep", "-f", f"^{re.escape(str(binary))}$"],
-                                  capture_output=True).returncode == 0
-        was_running = running()
-        subprocess.run([str(binary), "--quit"], capture_output=True, timeout=20)
+            found = subprocess.run(["/usr/bin/pgrep", "-f", f"^{re.escape(str(binary))}$"],
+                                   capture_output=True, text=True)
+            return set(found.stdout.split())
+        old = running()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            subprocess.run([str(binary), "--quit"], capture_output=True, timeout=20)
+        # macOS may start the new build by itself, so wait for the old processes only.
         for _ in range(50):
-            if not running():
+            if not old & running():
                 break
             time.sleep(0.1)
         else:
             raise Refused("installed, but the old process is still running: log out and in again")
-        if was_running:
+        if old and not running():
             subprocess.run(["/usr/bin/open", str(self.app)], capture_output=True)
             for _ in range(50):
                 if running():
@@ -272,7 +294,7 @@ class Live:
 
 
 def describe(entry):
-    plugin = (entry["plugin_commit"] or "unchanged")[:7]
+    plugin = (entry["plugin_commit"] or "unknown")[:7]
     return f"{entry['label']}  frontend {(entry['commit'] or 'unknown')[:7]}  plugin {plugin}  {entry['at']}"
 
 
@@ -310,6 +332,7 @@ def main(argv=None, live=None):
             backup = options.backup.resolve() if options.backup else None
             if backup and not (backup / "Info.plist").is_file():
                 raise Refused("--backup must be the Contents directory of an app")
+            live.refuse_reused_label(vars(options))
             live.append(live.entry("record", vars(options), backup))
         else:
             if bool(options.plugin) != bool(options.plugin_commit):
@@ -319,14 +342,18 @@ def main(argv=None, live=None):
                 raise Refused("the installed files differ from the record: find out why first")
             sha = full_commit(options.commit)
             plugin_commit = options.plugin_commit or (entry or {}).get("plugin_commit")
+            build = {"label": options.label, "commit": sha, "plugin_commit": plugin_commit}
+            live.refuse_reused_label(build)
             with tempfile.TemporaryDirectory() as directory:
                 work = pathlib.Path(directory)
-                app = assemble(fetch(sha, work, live.state / "download"), live.app, options.plugin, work)
+                package = fetch(sha, work, live.state / "download")
+                for name in kept_data_differences(package, live.app):
+                    print(f"kept the installed SharedSupport/{name}, the package has another version")
+                app = assemble(package, live.app, options.plugin, work)
                 if options.check:
                     print(f"{options.label} is ready to install; nothing was changed")
                     return 0
-                live.swap(app / "Contents", "install",
-                          {"label": options.label, "commit": sha, "plugin_commit": plugin_commit})
+                live.swap(app / "Contents", "install", build)
         print(describe(live.history()[-1]))
     return 0
 

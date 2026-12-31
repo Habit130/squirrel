@@ -93,6 +93,7 @@ class LiveTest(unittest.TestCase):
         build = self.make("build/Squirrel.app", "new")
         with mock.patch.object(live, "full_commit", return_value="b" * 40), \
                 mock.patch.object(live, "fetch", return_value=build), \
+                mock.patch.object(live, "kept_data_differences", return_value=[]), \
                 mock.patch.object(live, "assemble", return_value=build):
             self.assertEqual(0, self.command("install", "bbb", "--label", "b", "--check")[0])
             self.assertEqual(("old", []), (self.text(), self.live.history()))
@@ -117,6 +118,44 @@ class LiveTest(unittest.TestCase):
                 archive = live.download(artifact, cache)
                 self.assertEqual(archive, live.download(artifact, cache))
         self.assertEqual((b"package", 2), (archive.read_bytes(), len(calls)))
+
+    def test_label_names_one_build(self):
+        self.command("record", "--label", "a", "--commit", "aaaaaaa")
+        self.command("record", "--label", "a", "--commit", "aaaaaaa")
+        with self.assertRaisesRegex(live.Refused, "another build"):
+            self.command("record", "--label", "a", "--commit", "bbbbbbb")
+        self.assertEqual(2, len(self.live.history()))
+
+    def test_differences_in_kept_data_are_listed(self):
+        build = self.make("build/Squirrel.app", "new")
+        for app, text in ((self.app, "old"), (build, "new")):
+            data = app / "Contents/SharedSupport"
+            (data / "build").mkdir(parents=True)
+            (data / "build/x.bin").write_text(text)
+            (data / "squirrel.yaml").write_text(text)
+            (data / "same.yaml").write_text("same")
+        (build / "Contents/SharedSupport/added.yaml").write_text("new")
+        self.assertEqual(["added.yaml", "squirrel.yaml"], live.kept_data_differences(build, self.app))
+
+    def restart_with(self, *polls):
+        """Run the real restart; each poll lists the process IDs that pgrep would report."""
+        answers, commands = list(polls), []
+
+        def fake(args, **_):
+            commands.append(pathlib.Path(args[0]).name)
+            pids = answers.pop(0) if commands[-1] == "pgrep" and len(answers) > 1 else answers[0]
+            return mock.Mock(stdout=pids, returncode=0)
+        with mock.patch.object(live.subprocess, "run", fake), mock.patch.object(live.time, "sleep"):
+            live.Live(self.app, self.root / "state").restart()
+        return commands
+
+    def test_restart_accepts_a_process_that_macos_started(self):
+        self.assertNotIn("open", self.restart_with("1", "1", "2"))
+
+    def test_restart_starts_the_app_and_reports_a_stuck_process(self):
+        self.assertIn("open", self.restart_with("1", "", "", "2"))
+        with self.assertRaisesRegex(live.Refused, "still running"):
+            self.restart_with("1")
 
     def test_rollback_needs_a_backup(self):
         with self.assertRaises(live.Refused):
