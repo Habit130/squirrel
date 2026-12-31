@@ -12,6 +12,7 @@ final class SquirrelInputController: IMKInputController {
   private static var unknownAppCnt: UInt = 0
   private static weak var activeController: SquirrelInputController?
   private static weak var observationController: SquirrelInputController?
+  private static var action: CompositionAction?
 
   private weak var client: IMKTextInput?
   private let rimeAPI: RimeApi_stdbool = rime_get_api_stdbool().pointee
@@ -47,11 +48,10 @@ final class SquirrelInputController: IMKInputController {
 
   // swiftlint:disable:next cyclomatic_complexity
   override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
-    guard NSApp.squirrelAppDelegate.acceptsInput else { return false }
+    guard let event, NSApp.squirrelAppDelegate.acceptsInput else { return false }
+    let outer = beginAction("key_handler", timestamp: event.timestamp)
+    defer { finishAction(outer) }
     beginRollingEvent()
-    guard let event = event else { return false }
-    InputArchiveEngine.shared.beginAction("key_handler", eventTimestamp: event.timestamp)
-    defer { InputArchiveEngine.shared.finishAction() }
     InputArchiveEngine.shared.notePendingOperation(archiveOperation(for: event))
     let modifiers = event.modifierFlags
 
@@ -67,7 +67,7 @@ final class SquirrelInputController: IMKInputController {
 
     let generation = rollingCommit.generation
     self.client ?= sender as? IMKTextInput
-    applyClientAppOptions()
+    guard applyClientAppOptions() else { return false }
 
     switch event.type {
     case .flagsChanged:
@@ -136,9 +136,9 @@ final class SquirrelInputController: IMKInputController {
 
   func selectCandidate(_ index: Int) -> Bool {
     guard NSApp.squirrelAppDelegate.acceptsInput else { return false }
+    let outer = beginAction("mouse_selection")
+    defer { finishAction(outer) }
     cancelRollingCommit()
-    InputArchiveEngine.shared.beginAction("mouse_selection", eventTimestamp: nil)
-    defer { InputArchiveEngine.shared.finishAction() }
     InputArchiveEngine.shared.notePendingOperation("mouse_selection")
     publishArchiveMetadata()
     let success = rimeAPI.select_candidate_on_current_page(session, index)
@@ -151,9 +151,9 @@ final class SquirrelInputController: IMKInputController {
   // swiftlint:disable:next identifier_name
   func page(up: Bool) -> Bool {
     guard NSApp.squirrelAppDelegate.acceptsInput else { return false }
+    let outer = beginAction("paging")
+    defer { finishAction(outer) }
     cancelRollingCommit()
-    InputArchiveEngine.shared.beginAction("paging", eventTimestamp: nil)
-    defer { InputArchiveEngine.shared.finishAction() }
     InputArchiveEngine.shared.notePendingOperation("paging")
     publishArchiveMetadata()
     var handled = false
@@ -195,7 +195,7 @@ final class SquirrelInputController: IMKInputController {
     beginRollingEvent()
     presentationRevision &+= 1
     self.client ?= sender as? IMKTextInput
-    applyClientAppOptions()
+    guard applyClientAppOptions() else { return }
     var keyboardLayout = NSApp.squirrelAppDelegate.config?.getString("keyboard_layout") ?? ""
     if keyboardLayout == "last" || keyboardLayout == "" {
       keyboardLayout = ""
@@ -205,7 +205,9 @@ final class SquirrelInputController: IMKInputController {
       keyboardLayout = "com.apple.keylayout.\(keyboardLayout)"
     }
     if keyboardLayout != "" {
+      let target = presentation
       client?.overrideKeyboard(withKeyboardNamed: keyboardLayout)
+      guard stillActive(target) else { return }
     }
     preedit = ""
     if session != 0 {
@@ -321,12 +323,12 @@ final class SquirrelInputController: IMKInputController {
     self.client ?= sender as? IMKTextInput
     guard NSApp.squirrelAppDelegate.rimeAvailable, session != 0 else { return }
     let observing = ownsObservation
-    if observing {
-      InputArchiveEngine.shared.beginAction("raw_finalization", eventTimestamp: nil)
+    let outer = beginAction("raw_finalization")
+    defer { finishAction(outer) }
+    if observing || outer {
       InputArchiveEngine.shared.notePendingOperation("raw_finalization")
-      publishArchiveMetadata()
     }
-    defer { if observing { InputArchiveEngine.shared.finishAction() } }
+    if observing { publishArchiveMetadata() }
     let operationSchema = currentOperationSchema()
     let input = rimeAPI.get_input(session).map { String(cString: $0) }
     if let owned = input, !owned.isEmpty {
@@ -363,25 +365,11 @@ final class SquirrelInputController: IMKInputController {
     return menu
   }
 
-  @objc func deploy() {
-    NSApp.squirrelAppDelegate.deploy()
-  }
-
-  @objc func syncUserData() {
-    NSApp.squirrelAppDelegate.syncUserData()
-  }
-
-  @objc func openLogFolder() {
-    NSApp.squirrelAppDelegate.openLogFolder()
-  }
-
-  @objc func openRimeFolder() {
-    NSApp.squirrelAppDelegate.openRimeFolder()
-  }
-
-  @objc func openWiki() {
-    NSApp.squirrelAppDelegate.openWiki()
-  }
+  @objc func deploy() { NSApp.squirrelAppDelegate.deploy() }
+  @objc func syncUserData() { NSApp.squirrelAppDelegate.syncUserData() }
+  @objc func openLogFolder() { NSApp.squirrelAppDelegate.openLogFolder() }
+  @objc func openRimeFolder() { NSApp.squirrelAppDelegate.openRimeFolder() }
+  @objc func openWiki() { NSApp.squirrelAppDelegate.openWiki() }
 
   private(set) var specialCommentIndices: [ReservedPropertyKey: Set<Int>] = [:]
 
@@ -623,6 +611,21 @@ private extension SquirrelInputController {
   // panel may still route raw text to the client, never restore ownership.
   var ownsObservation: Bool { Self.observationController === self }
 
+  func beginAction(_ name: String, timestamp: TimeInterval? = nil) -> Bool {
+    InputArchiveEngine.shared.beginAction(name, eventTimestamp: timestamp)
+    guard Self.action == nil else { return false }
+    Self.action = CompositionAction(self)
+    return true
+  }
+
+  func finishAction(_ outer: Bool) {
+    InputArchiveEngine.shared.finishAction()
+    guard outer else { return }
+    let completed = Self.action
+    Self.action = nil
+    completed?.drain()
+  }
+
   // Keep only the owning identifiers across a transfer. Never save an
   // input string, a candidate page or permission to write to another binding.
   struct ObservationOwner {
@@ -685,11 +688,17 @@ private extension SquirrelInputController {
     }
   }
 
+  func finishInterrupted(_ owner: ObservationOwner?, replaced: Bool = false, _ terminal: @escaping () -> Void) {
+    guard let owner, owner.canResume else { return }
+    guard let action = Self.action else { return owner.finish(terminal) }
+    action.complete(for: self, replaced: replaced) { owner.finish(terminal) }
+  }
+
   func noteUnavailable(schema: String) {
     if ownsObservation {
       InputArchiveEngine.shared.recordUnavailable(schema: schema)
     } else {
-      parkedObservation?.finish { InputArchiveEngine.shared.recordUnavailable(schema: schema) }
+      finishInterrupted(parkedObservation) { InputArchiveEngine.shared.recordUnavailable(schema: schema) }
     }
     parkedObservation = nil
   }
@@ -748,8 +757,10 @@ private extension SquirrelInputController {
     }
     if current {
       terminal()
-    } else if observationIdentity.0 != owner?.process {
-      owner?.finish(terminal)
+    } else {
+      if !confirmed { archive.markActionFrame(excluded: true) }
+      let replaced = observing && archive.processOpen && identity.0 != observationIdentity.0
+      finishInterrupted(owner, replaced: replaced, terminal)
     }
   }
 
@@ -814,13 +825,20 @@ private extension SquirrelInputController {
         appOptionDefaults[key] = rimeAPI.get_option(session, key)
       }
     }
-    applyClientAppOptions()
     InputArchiveEngine.shared.reloadConfiguration()
-    print("createSession: \(currentApp)")
   }
 
-  func applyClientAppOptions() {
+  func stillActive(_ target: CompositionPresentation) -> Bool {
+    NSApp.squirrelAppDelegate.acceptsInput && Self.activeController === self && ownsObservation &&
+      target == presentation && (session == 0 || rimeAPI.find_session(session))
+  }
+
+  func applyClientAppOptions() -> Bool {
+    // Query only once on the event path, including session recreation.
+    // The remote client may have transferred focus or shut down Rime.
+    let target = presentation
     let incomingBundle = client?.bundleIdentifier()
+    guard stillActive(target) else { return false }
     let identity = AppRetarget.resolveApp(
       bundleIdentifier: incomingBundle,
       currentApp: currentApp,
@@ -829,7 +847,7 @@ private extension SquirrelInputController {
     if !identity.appChanged, appliedAppOptions != nil, session != 0 {
       currentApp = identity.name
       Self.unknownAppCnt = identity.nextUnknownIndex
-      return
+      return true
     }
     if identity.appChanged && ownsObservation {
       InputArchiveEngine.shared.noteContinuityCut("retarget")
@@ -871,6 +889,7 @@ private extension SquirrelInputController {
         }
       }
     }
+    return true
   }
 
   func refreshInlinePresentation() {
@@ -936,10 +955,7 @@ private extension SquirrelInputController {
   }
 
   func refreshStatus() -> (schema: String, offeredBeforeRefresh: Bool) {
-    var status = RimeStatus_stdbool.rimeStructInit()
-    guard rimeAPI.get_status(session, &status) else { return ("", false) }
-    let schema = status.schema_id.map { String(cString: $0) } ?? ""
-    _ = rimeAPI.free_status(&status)
+    let schema = currentOperationSchema()
     guard !schema.isEmpty, schema != schemaId else { return (schema, false) }
     schemaId = schema
     if schema != InputArchive.supportedSchema {
@@ -992,25 +1008,7 @@ private extension SquirrelInputController {
       let caretPos = String.Index(preedit.utf8.index(preedit.utf8.startIndex, offsetBy: Int(ctx.composition.cursor_pos)), within: preedit) ?? preedit.startIndex
 
       let preview = inlineCandidate && !menu.hidesChoices ? ctx.commit_text_preview.map { String(cString: $0) } ?? "" : ""
-      let numCandidates = Int(ctx.menu.num_candidates)
-      var candidates = [String]()
-      var comments = [String]()
-      for i in 0..<numCandidates {
-        let candidate = ctx.menu.candidates[i]
-        candidates.append(candidate.text.map { String(cString: $0) } ?? "")
-        comments.append(candidate.comment.map { String(cString: $0) } ?? "")
-      }
-      var labels = [String]()
-      // swiftlint:disable identifier_name
-      if let select_keys = ctx.menu.select_keys {
-        labels = String(cString: select_keys).map { String($0) }
-      } else if let select_labels = ctx.select_labels {
-        let pageSize = Int(ctx.menu.page_size)
-        for i in 0..<pageSize {
-          labels.append(select_labels[i].map { String(cString: $0) } ?? "")
-        }
-      }
-      // swiftlint:enable identifier_name
+      let (candidates, comments, labels) = ctx.copiedMenu()
       let page = Int(ctx.menu.page_no)
       let lastPage = ctx.menu.is_last_page
 
@@ -1049,37 +1047,11 @@ private extension SquirrelInputController {
       } else if inlineCandidate && !menu.hidesChoices {
         var candidatePreview = preview
         let endOfCandidatePreview = candidatePreview.endIndex
-        if inlinePreedit {
-          // 左移光標後的情形：
-          // preedit:             ^已選某些字[xiang zuo yi dong]|guangbiao$
-          // commit_text_preview: ^已選某些字向左移動$
-          // candidate_preview:   ^已選某些字[向左移動]|guangbiao$
-          // 繼續翻頁至指定更短字詞的情形：
-          // preedit:             ^已選某些字[xiang zuo]yidong|guangbiao$
-          // commit_text_preview: ^已選某些字向左yidong$
-          // candidate_preview:   ^已選某些字[向左]yidong|guangbiao$
-          // 光標移至當前段落最左端的情形：
-          // preedit:             ^已選某些字|[xiang zuo yi dong guang biao]$
-          // commit_text_preview: ^已選某些字向左移動光標$
-          // candidate_preview:   ^已選某些字|[向左移動光標]$
-          // 討論：
-          // preedit 與 commit_text_preview 中“已選某些字”部分一致
-          // 因此，選中範圍即正在翻譯的碼段“向左移動”中，兩者的 start 值一致
-          // 光標位置的範圍是 start ..= endOfCandidatePreview
-          if caretPos >= end && caretPos < preedit.endIndex {
-            // 從 preedit 截取光標後未翻譯的編碼“guangbiao”
-            candidatePreview += preedit[caretPos...]
-          }
-        } else {
-          // 翻頁至指定更短字詞的情形：
-          // preedit:             ^已選某些字[xiang zuo]yidong|guangbiao$
-          // commit_text_preview: ^已選某些字向左yidongguangbiao$
-          // candidate_preview:   ^已選某些字[向左???]|$
-          // 光標移至當前段落最左端，繼續翻頁至指定更短字詞的情形：
-          // preedit:             ^已選某些字|[xiang zuo]yidongguangbiao$
-          // commit_text_preview: ^已選某些字向左yidongguangbiao$
-          // candidate_preview:   ^已選某些字|[向左]???$
-          // FIXME: add librime APIs to support preview candidate without remaining code.
+        // An inline preedit can contain untranslated spelling after
+        // the caret. The preview shares the selected prefix but omits
+        // that suffix. With a separate preedit Rime includes the rest.
+        if inlinePreedit && caretPos >= end && caretPos < preedit.endIndex {
+          candidatePreview += preedit[caretPos...]
         }
         // preedit can contain additional prompt text before start:
         // ^(prompt)[selection]$
@@ -1091,7 +1063,7 @@ private extension SquirrelInputController {
              caretPos: caretPos.utf16Offset(in: candidatePreview))
       } else {
         if inlinePreedit {
-          show(preedit: preedit, selRange: NSRange(location: start.utf16Offset(in: preedit), length: preedit.utf16.distance(from: start, to: end)), caretPos: caretPos.utf16Offset(in: preedit))
+          show(preedit: preedit, selRange: selRange, caretPos: caretPos.utf16Offset(in: preedit))
         } else {
           // Use a full-width space placeholder to prevent iTerm2 from echoing raw preedit;
           // half-width placeholders make the Chinese composition baseline unstable.

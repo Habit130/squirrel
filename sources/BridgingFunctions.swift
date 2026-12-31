@@ -12,7 +12,30 @@ protocol DataSizeable {
   var data_size: Int32 { get set }
 }
 
-extension RimeContext_stdbool: DataSizeable {}
+extension RimeContext_stdbool: DataSizeable {
+  // Copy all C strings before releasing the context and calling back into IMK.
+  func copiedMenu() -> (candidates: [String], comments: [String], labels: [String]) {
+    var candidates = [String]()
+    var comments = [String]()
+    for index in 0..<Int(menu.num_candidates) {
+      let candidate = menu.candidates[index]
+      candidates.append(candidate.text.map { String(cString: $0) } ?? "")
+      comments.append(candidate.comment.map { String(cString: $0) } ?? "")
+    }
+    let labels: [String]
+    if let keys = menu.select_keys {
+      labels = String(cString: keys).map { String($0) }
+    } else if let supplied = select_labels {
+      labels = (0..<Int(menu.page_size)).map { index in
+        supplied[index].map { String(cString: $0) } ?? ""
+      }
+    } else {
+      labels = []
+    }
+    return (candidates, comments, labels)
+  }
+}
+
 extension RimeTraits: DataSizeable {}
 extension RimeCommit: DataSizeable {}
 extension RimeStatus_stdbool: DataSizeable {}

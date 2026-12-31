@@ -15,6 +15,32 @@ struct CompositionPresentation: Equatable {
   let application: String
 }
 
+/// A synchronous controller entry can receive a late deactivation from a
+/// different client. Finish the outer action before reporting that other
+/// outcome, still on this stack and before returning to IMK.
+final class CompositionAction {
+  let controller: ObjectIdentifier
+  private var completions: [() -> Void] = []
+
+  init(_ controller: AnyObject) {
+    self.controller = ObjectIdentifier(controller)
+  }
+
+  func complete(for sender: AnyObject, replaced: Bool, _ body: @escaping () -> Void) {
+    if controller == ObjectIdentifier(sender) && !replaced {
+      body()
+    } else {
+      completions.append(body)
+    }
+  }
+
+  func drain() {
+    let work = completions
+    completions.removeAll()
+    for completion in work { completion() }
+  }
+}
+
 /// One outstanding read for a Rime menu. The plugin owns the word
 /// boundaries and candidate. This handoff contains neither text nor a timer.
 struct RollingCommit {

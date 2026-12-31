@@ -11,6 +11,18 @@ enum RollingCommitProbe {
   static func main() {
     let first = NSObject()
     let second = NSObject()
+    // Model synchronous IMK callbacks. The outer action can finish its own
+    // observation immediately. Neither a late deactivation nor a replaced
+    // process can overwrite the owning action before it returns.
+    let action = CompositionAction(first)
+    var delivered = [Int]()
+    action.complete(for: second, replaced: false) { delivered.append(2) }
+    action.complete(for: first, replaced: true) { delivered.append(3) }
+    action.complete(for: first, replaced: false) { delivered.append(1) }
+    precondition(delivered == [1])
+    action.drain()
+    action.drain()
+    precondition(delivered == [1, 2, 3])
     let source = RollingCommit.Destination(session: 1, client: ObjectIdentifier(first), markedLength: 3, inputSource: "A")
     let moved = RollingCommit.Destination(session: 1, client: ObjectIdentifier(second), markedLength: 3, inputSource: "A")
     let recreated = RollingCommit.Destination(session: 2, client: ObjectIdentifier(first), markedLength: 3, inputSource: "A")
