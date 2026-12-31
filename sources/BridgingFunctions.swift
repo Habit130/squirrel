@@ -12,6 +12,32 @@ protocol DataSizeable {
   var data_size: Int32 { get set }
 }
 
+extension RimeApi_stdbool {
+  func currentSchema(_ session: RimeSessionId) -> String {
+    var status = RimeStatus_stdbool.rimeStructInit()
+    guard session != 0, get_status(session, &status) else { return "" }
+    defer { _ = free_status(&status) }
+    return status.schema_id.map { String(cString: $0) } ?? ""
+  }
+
+  func takeCommittedText(_ session: RimeSessionId) -> String? {
+    var commit = RimeCommit.rimeStructInit()
+    guard get_commit(session, &commit) else { return nil }
+    defer { _ = free_commit(&commit) }
+    return commit.text.map { String(cString: $0) }
+  }
+
+  func propertyBytes(_ key: String, in session: RimeSessionId, capacity: Int) -> [CChar]? {
+    guard session != 0 else { return nil }
+    var buffer = [CChar](repeating: 0, count: capacity)
+    let found = buffer.withUnsafeMutableBufferPointer { pointer in
+      get_property(session, key, pointer.baseAddress, pointer.count)
+    }
+    // A full buffer may lack a terminating zero.
+    return found && buffer.contains(0) ? buffer : nil
+  }
+}
+
 struct RimePreedit {
   let text: String
   let selection: NSRange

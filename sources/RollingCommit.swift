@@ -31,6 +31,7 @@ struct CompositionInsertion {
 /// outcome, still on this stack and before returning to IMK.
 final class CompositionAction {
   let controller: ObjectIdentifier
+  var operation: String?
   private var completions: [() -> Void] = []
 
   init(_ controller: AnyObject) {

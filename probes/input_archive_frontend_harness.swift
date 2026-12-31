@@ -309,11 +309,38 @@ enum InputArchiveFrontendHarness {
     checkClientReplacement(first, delegate: delegate)
     checkRawDestination(first, delegate: delegate)
     checkRefreshDuringLookup(first, second, other)
+    checkUntrackedFlag(first)
     first.activateServer(client)
     #if ROLLING_READER_PROBE
     delegate.installRimeNotificationHandler()
     checkRollingNotifications(first)
     #endif
+  }
+
+  static func checkUntrackedFlag(_ first: SquirrelInputController) {
+    func flag(_ modifiers: NSEvent.ModifierFlags) {
+      let event = NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: modifiers, timestamp: 0,
+                                   windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "",
+                                   isARepeat: false, keyCode: 63)!
+      _ = first.handle(event, client: client)
+    }
+    for action in ["key", "commit", "deactivate"] {
+      client.reset()
+      first.activateServer(client)
+      flag([])
+      type("ni")
+      client.bundleBarrier = { flag(.function) }
+      if action == "key" {
+        expect(first.handle(keyEvent(keyCode: 4, characters: "h", flags: []), client: client),
+               "a modifier-only redraw interrupted the key")
+      }
+      if action == "deactivate" { first.deactivateServer(client) } else { first.commitComposition(client) }
+      let state = first.compositionFinalizationState(rimeAvailable: true)
+      expect(client.inserts == [action == "key" ? "nih" : "ni"] && state.pendingInput?.isEmpty == true,
+             "untracked modifier interrupted " + action)
+      if action == "deactivate" { expect(!state.hasClient, "modifier-only callback reactivated a closing client") }
+    }
+    client.reset()
   }
 
   static func checkRefreshDuringLookup(_ first: SquirrelInputController, _ second: SquirrelInputController,
