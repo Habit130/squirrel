@@ -22,6 +22,7 @@ final class SquirrelInputController: IMKInputController {
   }
 
   private var pendingArchiveCommit: PendingArchiveCommit?
+  private var rollingCommit = RollingCommit()
   private var lastModifiers: NSEvent.ModifierFlags = .init()
   private var session: RimeSessionId = 0
   private var schemaId: String = ""
@@ -38,6 +39,8 @@ final class SquirrelInputController: IMKInputController {
 
   // swiftlint:disable:next cyclomatic_complexity
   override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
+    cancelRollingCommit()
+    let generation = rollingCommit.generation
     guard let event = event else { return false }
     InputArchiveEngine.shared.beginAction("key_handler", eventTimestamp: event.timestamp)
     defer { InputArchiveEngine.shared.finishAction() }
@@ -109,6 +112,9 @@ final class SquirrelInputController: IMKInputController {
           let rimeModifiers = SquirrelKeycode.osxModifiersToRime(modifiers: modifiers)
           handled = processKey(rimeKeycode, modifiers: rimeModifiers)
           rimeUpdate()
+          if RollingCommit.canRequest(handled: handled, key: rimeKeycode, modifiers: rimeModifiers) {
+            requestRollingCommit(after: generation)
+          }
         }
       }
 
@@ -120,6 +126,7 @@ final class SquirrelInputController: IMKInputController {
   }
 
   func selectCandidate(_ index: Int) -> Bool {
+    cancelRollingCommit()
     InputArchiveEngine.shared.beginAction("mouse_selection", eventTimestamp: nil)
     defer { InputArchiveEngine.shared.finishAction() }
     InputArchiveEngine.shared.notePendingOperation("mouse_selection")
@@ -133,6 +140,7 @@ final class SquirrelInputController: IMKInputController {
 
   // swiftlint:disable:next identifier_name
   func page(up: Bool) -> Bool {
+    cancelRollingCommit()
     InputArchiveEngine.shared.beginAction("paging", eventTimestamp: nil)
     defer { InputArchiveEngine.shared.finishAction() }
     InputArchiveEngine.shared.notePendingOperation("paging")
@@ -146,6 +154,7 @@ final class SquirrelInputController: IMKInputController {
   }
 
   func moveCaret(forward: Bool) -> Bool {
+    cancelRollingCommit()
     publishArchiveMetadata()
     let currentCaretPos = rimeAPI.get_caret_pos(session)
     guard let input = rimeAPI.get_input(session) else { return false }
@@ -170,6 +179,7 @@ final class SquirrelInputController: IMKInputController {
   }
 
   override func activateServer(_ sender: Any!) {
+    cancelRollingCommit()
     self.client ?= sender as? IMKTextInput
     applyClientAppOptions()
     var keyboardLayout = NSApp.squirrelAppDelegate.config?.getString("keyboard_layout") ?? ""
@@ -241,6 +251,7 @@ final class SquirrelInputController: IMKInputController {
   }
 
   func applyCompositionFinalization(_ plan: CompositionFinalizationPlan) {
+    cancelRollingCommit()
     switch plan.clientAction {
     case .leaveUnchanged:
       break
@@ -269,6 +280,7 @@ final class SquirrelInputController: IMKInputController {
   }
 
   override func hidePalettes() {
+    cancelRollingCommit()
     hidePalettes(immediately: true)
   }
 
@@ -278,6 +290,7 @@ final class SquirrelInputController: IMKInputController {
   }
 
   override func commitComposition(_ sender: Any!) {
+    cancelRollingCommit()
     self.client ?= sender as? IMKTextInput
     InputArchiveEngine.shared.beginAction("raw_finalization", eventTimestamp: nil)
     defer { InputArchiveEngine.shared.finishAction() }
@@ -425,6 +438,69 @@ final class SquirrelInputController: IMKInputController {
   }
 }
 
+extension SquirrelInputController {
+  func cancelRollingCommit() {
+    rollingCommit.cancel()
+  }
+
+  private var rollingDestination: RollingCommit.Destination? {
+    let delegate = NSApp.squirrelAppDelegate
+    guard delegate.rimeAvailable, session != 0, let client,
+          let panel = delegate.panel, panel.inputController === self,
+          panel.showsFirstCandidate, !preedit.isEmpty, chordKeyCount == 0,
+          schemaId == "luna_pinyin",
+          !InputArchiveSignals.secureEventInputEnabled(),
+          (delegate.config?.getString(InputArchive.socketConfigKey) ?? "").isEmpty,
+          let source = SquirrelInstaller.currentInputSourceID(),
+          source == "im.rime.inputmethod.Squirrel" || SquirrelInstaller.InputMode(rawValue: source) != nil,
+          rimeAPI.find_session(session) else { return nil }
+    return RollingCommit.Destination(
+      session: session, client: ObjectIdentifier(client), markedLength: preedit.utf16.count, inputSource: source
+    )
+  }
+
+  private func rollingTicket(_ property: String) -> String? {
+    guard NSApp.squirrelAppDelegate.rimeAvailable, session != 0 else { return nil }
+    // get_property may fill the whole buffer without writing a terminator.
+    var buffer = [CChar](repeating: 0, count: 32)
+    let found = buffer.withUnsafeMutableBufferPointer { pointer in
+      rimeAPI.get_property(session, property, pointer.baseAddress, pointer.count)
+    }
+    return found ? RollingCommit.ticket(in: buffer) : nil
+  }
+
+  private func requestRollingCommit(after generation: UInt) {
+    guard generation == rollingCommit.generation,
+          let ticket = rollingTicket("rolling_commit_offer"),
+          let client, let destination = rollingDestination else { return }
+    rimeAPI.set_property(session, "rolling_commit_request", ticket)
+    // Round-trip to the text client only for a complete spelling. It can
+    // reenter handle(), invalidating the generation before we save the mark.
+    guard rollingTicket("rolling_commit_check") == ticket else { return }
+    let marked = client.markedRange()
+    _ = rollingCommit.request(ticket, at: destination, markedRange: marked, after: generation)
+  }
+
+  func finishRollingCommit(_ ticket: String, for sessionId: RimeSessionId) {
+    guard session == sessionId, let client, let destination = rollingDestination,
+          rollingCommit.matches(ticket, at: destination) else { return }
+    let marked = client.markedRange()
+    let bundle = client.bundleIdentifier()
+    let target = AppRetarget.resolveApp(bundleIdentifier: bundle, currentApp: currentApp, nextUnknownIndex: Self.unknownAppCnt)
+    guard !target.appChanged,
+          rollingDestination == destination,
+          rollingCommit.take(ticket, at: destination, markedRange: marked) else { return }
+    // The processor rechecks the exact menu before sending. Consume through
+    // the same path as a key, without synthesizing an explicit selection.
+    withExtendedLifetime(client) {
+      rimeAPI.set_property(session, "rolling_commit_finish", ticket)
+      if let input = rimeAPI.get_input(session), input.pointee == 0 {
+        rimeUpdate()
+      }
+    }
+  }
+}
+
 private extension SquirrelInputController {
 
   func commitRawFinalization(_ text: String, schema: String) {
@@ -491,6 +567,7 @@ private extension SquirrelInputController {
   }
 
   func createSession() {
+    cancelRollingCommit()
     InputArchiveEngine.shared.noteContinuityCut("session_recreation")
     appliedAppOptions = nil
     appOptionDefaults = [:]
@@ -574,6 +651,7 @@ private extension SquirrelInputController {
   }
 
   func destroySession() {
+    cancelRollingCommit()
     if session != 0 {
       _ = rimeAPI.destroy_session(session)
       session = 0
@@ -846,6 +924,7 @@ private extension SquirrelInputController {
   }
 
   private func handleASCIIModeToggle(_ notification: Notification) {
+    cancelRollingCommit()
     guard let enableASCII = notification.object as? Bool else { return }
     guard session != 0 && rimeAPI.find_session(session) else { return }
 

@@ -92,10 +92,16 @@ final class SquirrelPanel: NSPanel {
     view.currentTheme.inlineCandidate
   }
 
+  var showsFirstCandidate: Bool {
+    isVisible && contentView?.isHidden == false && page == 0 &&
+      index == 0 && cursorIndex == 0 && !candidates.isEmpty
+  }
+
   // swiftlint:disable:next cyclomatic_complexity
   override func sendEvent(_ event: NSEvent) {
     switch event.type {
     case .leftMouseDown:
+      inputController?.cancelRollingCommit()
       let (index, _, pagingUp) =  view.click(at: mousePosition())
       if let pagingUp {
         self.pagingUp = pagingUp
@@ -134,9 +140,11 @@ final class SquirrelPanel: NSPanel {
     case .mouseMoved:
       let (index, _, _) = view.click(at: mousePosition())
       if let index = index, cursorIndex != index && index >= 0 && index < candidates.count {
+        inputController?.cancelRollingCommit()
         update(preedit: preedit, selRange: selRange, caretPos: caretPos, candidates: candidates, comments: comments, labels: labels, highlighted: index, page: page, lastPage: lastPage, update: false)
       }
     case .scrollWheel:
+      inputController?.cancelRollingCommit()
       if event.phase == .began {
         scrollDirection = .zero
       } else if event.phase == .ended || (event.phase == .init(rawValue: 0) && event.momentumPhase != .init(rawValue: 0)) {

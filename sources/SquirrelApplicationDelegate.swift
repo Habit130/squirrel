@@ -31,7 +31,7 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
 
   let rimeAPI: RimeApi_stdbool = rime_get_api_stdbool().pointee
   // librime calls are illegal after finalize until the next initialize.
-  private var rimeAvailable = false
+  private(set) var rimeAvailable = false
   var config: SquirrelConfig?
   var panel: SquirrelPanel?
   var enableNotifications = false
@@ -289,6 +289,13 @@ private func notificationHandler(contextObject: UnsafeMutableRawPointer?, sessio
           delegate.showStatusMessage(msgTextLong: longLabel(), msgTextShort: shortLabel())
         }
       }
+    }
+    return
+  } else if messageType == "rolling_commit_ready", let ticket = messageValue {
+    // Service::Notify holds its lock until this handler returns. Reenter Rime
+    // on the next main queue turn, after any intervening input can cancel.
+    DispatchQueue.main.async { [weak delegate] in
+      delegate?.panel?.inputController?.finishRollingCommit(ticket, for: sessionId)
     }
     return
   } else if messageType == "property", let messageValue = messageValue,

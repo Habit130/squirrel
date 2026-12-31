@@ -93,6 +93,7 @@
 		C11900022F4A1190000AC119 /* AppRetarget.swift in Sources */ = {isa = PBXBuildFile; fileRef = C11900012F4A1190000AC119 /* AppRetarget.swift */; };
 		C12300022F4A1230000AC123 /* CLIBuildStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = C12300012F4A1230000AC123 /* CLIBuildStatus.swift */; };
 		C11800022F4A1180000AC118 /* CompositionFinalization.swift in Sources */ = {isa = PBXBuildFile; fileRef = C11800012F4A1180000AC118 /* CompositionFinalization.swift */; };
+		C45100022F4A4510000AC451 /* RollingCommit.swift in Sources */ = {isa = PBXBuildFile; fileRef = C45100012F4A4510000AC451 /* RollingCommit.swift */; };
 		C18900022F4A1890000AC189 /* InputArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = C18900012F4A1890000AC189 /* InputArchive.swift */; };
 		C18900042F4A1890000AC189 /* InputArchiveProducer.swift in Sources */ = {isa = PBXBuildFile; fileRef = C18900032F4A1890000AC189 /* InputArchiveProducer.swift */; };
 		C18900062F4A1890000AC189 /* InputArchiveEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = C18900052F4A1890000AC189 /* InputArchiveEngine.swift */; };
@@ -337,6 +338,7 @@
 		C11900012F4A1190000AC119 /* AppRetarget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = AppRetarget.swift; path = sources/AppRetarget.swift; sourceTree = "<group>"; };
 		C12300012F4A1230000AC123 /* CLIBuildStatus.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = CLIBuildStatus.swift; path = sources/CLIBuildStatus.swift; sourceTree = "<group>"; };
 		C11800012F4A1180000AC118 /* CompositionFinalization.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = CompositionFinalization.swift; path = sources/CompositionFinalization.swift; sourceTree = "<group>"; };
+		C45100012F4A4510000AC451 /* RollingCommit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = RollingCommit.swift; path = sources/RollingCommit.swift; sourceTree = "<group>"; };
 		C18900012F4A1890000AC189 /* InputArchive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = InputArchive.swift; path = sources/InputArchive.swift; sourceTree = "<group>"; };
 		C18900032F4A1890000AC189 /* InputArchiveProducer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = InputArchiveProducer.swift; path = sources/InputArchiveProducer.swift; sourceTree = "<group>"; };
 		C18900052F4A1890000AC189 /* InputArchiveEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = InputArchiveEngine.swift; path = sources/InputArchiveEngine.swift; sourceTree = "<group>"; };
@@ -397,6 +399,7 @@
 				C11900012F4A1190000AC119 /* AppRetarget.swift */,
 				C12300012F4A1230000AC123 /* CLIBuildStatus.swift */,
 				C11800012F4A1180000AC118 /* CompositionFinalization.swift */,
+				C45100012F4A4510000AC451 /* RollingCommit.swift */,
 				C12100012F4A1210000AC121 /* PagingHitPaths.swift */,
 				C18900012F4A1890000AC189 /* InputArchive.swift */,
 				C18900032F4A1890000AC189 /* InputArchiveProducer.swift */,
@@ -684,6 +687,7 @@
 				C11900022F4A1190000AC119 /* AppRetarget.swift in Sources */,
 				C12300022F4A1230000AC123 /* CLIBuildStatus.swift in Sources */,
 				C11800022F4A1180000AC118 /* CompositionFinalization.swift in Sources */,
+				C45100022F4A4510000AC451 /* RollingCommit.swift in Sources */,
 				C12100022F4A1210000AC121 /* PagingHitPaths.swift in Sources */,
 				C18900022F4A1890000AC189 /* InputArchive.swift in Sources */,
 				C18900042F4A1890000AC189 /* InputArchiveProducer.swift in Sources */,
