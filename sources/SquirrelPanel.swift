@@ -102,6 +102,12 @@ final class SquirrelPanel: NSPanel {
 
   // swiftlint:disable:next cyclomatic_complexity
   override func sendEvent(_ event: NSEvent) {
+    // A queued exit or mouse-up can arrive after the menu was dismissed.
+    // Do not redraw the previous page or act on its hit targets.
+    guard !ignoresMouseEvents, statusTimer == nil else {
+      super.sendEvent(event)
+      return
+    }
     switch event.type {
     case .leftMouseDown:
       inputController?.cancelRollingCommit()
@@ -184,6 +190,11 @@ final class SquirrelPanel: NSPanel {
   func hide(immediately: Bool = false) {
     rollingMenu = .normal
     firstCandidateBody = nil
+    pagingUp = nil
+    candidates = []
+    comments = []
+    labels = []
+    preedit = ""
     statusTimer?.invalidate()
     statusTimer = nil
     maxHeight = 0
