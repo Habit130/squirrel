@@ -312,12 +312,57 @@ enum InputArchiveFrontendHarness {
     checkUntrackedFlag(first)
     checkWindowReturn(first, second, other)
     checkMenuPublication(first)
+    checkSwitcher(first, other, delegate)
     checkChordTransfer(first, other)
     first.activateServer(client)
     #if ROLLING_READER_PROBE
     delegate.installRimeNotificationHandler()
     checkRollingNotifications(first)
     #endif
+  }
+
+  static func checkSwitcher(_ first: SquirrelInputController, _ other: RecordingTextClient,
+                            _ delegate: SquirrelApplicationDelegate) {
+    let bundle = client.bundle
+    for action in ["commit", "deactivate", "replace", "switch", "rebound", "missing", "empty", "escape"] {
+      client.bundle = bundle
+      first.activateServer(client)
+      client.reset()
+      other.reset()
+      if action != "empty" { type("ni") }
+      sendKey(118, "\u{f707}")
+      expect(first.currentOperationSchema() == ".default" &&
+             first.compositionFinalizationState(rimeAvailable: true).pendingInput == "",
+             "test menu did not conceal the spelling")
+      let marks = client.marked.count
+      switch action {
+      case "deactivate": first.deactivateServer(client)
+      case "switch": delegate.finalizeStrandedComposition(inputSourceID: "com.apple.keylayout.ABC")
+      case "rebound", "replace", "missing":
+        if action == "rebound" { client.bundle = "org.rime.new" }
+        if action == "missing" { first.archiveSetClientForFixture(nil) }
+        let next = action == "rebound" ? client : other
+        first.activateServer(next)
+        _ = first.handle(keyEvent(keyCode: 53, characters: "\u{1b}", flags: []), client: next)
+      default:
+        if action == "escape" {
+          clearComposition()
+          expect(first.compositionFinalizationState(rimeAvailable: true).pendingInput == "ni",
+                 "closing the menu normally lost its original spelling")
+        }
+        first.commitComposition(client)
+      }
+      if action == "empty" {
+        expect(client.marked.count > marks && client.marked.last == "", "empty switcher left a mark")
+      }
+      let deliver = !["missing", "rebound", "empty"].contains(action)
+      expect(client.inserts == (deliver ? ["ni"] : []) && other.inserts.isEmpty,
+             "switcher misdirected text on " + action)
+      expect(first.currentOperationSchema() == "luna_pinyin" &&
+             first.compositionFinalizationState(rimeAvailable: true).pendingInput == "",
+             "switcher left hidden input on " + action)
+    }
+    client.reset()
   }
 
   static func checkMenuPublication(_ first: SquirrelInputController) {

@@ -80,6 +80,27 @@ struct SquirrelKeycode {
     code == XK_Escape || (modifiers & kControlMask.rawValue != 0 && (code == XK_c || code == XK_C || code == XK_bracketleft))
   }
 
+  static func archiveOperation(for event: NSEvent) -> String {
+    if event.type == .flagsChanged {
+      return "flags"
+    }
+    if event.modifierFlags.contains(.command) {
+      return "command"
+    }
+    switch event.keyCode {
+    case 51:
+      return "backspace"
+    case 49:
+      return "space"
+    case 53:
+      return "escape"
+    case 18, 19, 20, 21, 23, 22, 26, 28, 25, 29:
+      return "number_select"
+    default:
+      return "key_update"
+    }
+  }
+
   static func keyboardLayout(_ name: String?) -> String? {
     guard let name, !name.isEmpty, name != "last" else { return nil }
     if name == "default" { return "com.apple.keylayout.ABC" }

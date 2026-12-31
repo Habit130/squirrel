@@ -129,6 +129,7 @@ final class SquirrelInputController: IMKInputController {
   }
 
   override func activateServer(_ sender: Any!) {
+    let resuming = Self.activeController !== self && client != nil && (sender as? IMKTextInput) === client
     guard NSApp.squirrelAppDelegate.acceptsInput, beginRollingEvent(for: sender), applyClientAppOptions() else { return }
     activationRevision &+= 1
     if let keyboardLayout = SquirrelKeycode.keyboardLayout(NSApp.squirrelAppDelegate.config?.getString("keyboard_layout")) {
@@ -140,6 +141,11 @@ final class SquirrelInputController: IMKInputController {
       let state = rimeAPI.get_option(session, "ascii_mode")
       let label = rimeAPI.get_state_label_abbreviated(session, "ascii_mode", state, true).asString
       NSApp.squirrelAppDelegate.updateStatusIcon(asciiMode: state, schemaLabel: label)
+      // The previous panel was shared and has been retired. Restore the
+      // editable spelling without issuing a request or replaying its page.
+      if resuming && !inlinePreedit && hasPendingInput && Self.activeController === self {
+        rimeUpdate(refresh: true, restoring: true)
+      }
     }
   }
 
@@ -188,12 +194,7 @@ final class SquirrelInputController: IMKInputController {
   }
 
   func compositionFinalizationState(rimeAvailable: Bool) -> CompositionFinalizationState {
-    let pending: String?
-    if rimeAvailable, session != 0, let input = rimeAPI.get_input(session) {
-      pending = String(cString: input)
-    } else {
-      pending = nil
-    }
+    let pending = rimeAvailable && session != 0 ? rimeAPI.get_input(session).map { String(cString: $0) } : nil
     return CompositionFinalizationState(
       hasActiveController: true,
       hasSession: session != 0,
@@ -216,7 +217,7 @@ final class SquirrelInputController: IMKInputController {
       preedit = ""
       hidePalettes()
     case .clearLocalState:
-      if plan.sessionDisposition == .destroyViaRime, chord.pending {
+      if plan.sessionDisposition == .destroyViaRime, hasPendingInput {
         commitRawFinalization("", schema: currentOperationSchema())
       } else {
         parkedObservation = nil
@@ -264,7 +265,7 @@ final class SquirrelInputController: IMKInputController {
     if observing { publishArchiveMetadata() }
     let operationSchema = currentOperationSchema()
     let input = rimeAPI.get_input(session).map { String(cString: $0) }
-    if let owned = input, !owned.isEmpty || chord.pending {
+    if let owned = input, hasPendingInput {
       commitRawFinalization(owned, schema: operationSchema)
     } else {
       // Empty pending input is not an unavailable client. Close the boundary
@@ -337,10 +338,7 @@ extension SquirrelInputController {
 
   // periphery:ignore
   func archiveSelectSchema(_ schema: String) -> Bool {
-    guard session != 0 else { return false }
-    return schema.withCString { pointer in
-      rimeAPI.select_schema(session, pointer)
-    }
+    session != 0 && rimeAPI.select_schema(session, schema)
   }
 
   // periphery:ignore
@@ -358,39 +356,13 @@ extension SquirrelInputController {
 
   private var hasPendingInput: Bool {
     guard NSApp.squirrelAppDelegate.rimeAvailable, session != 0, rimeAPI.find_session(session) else { return false }
-    return chord.pending || rimeAPI.get_input(session).map { $0.pointee != 0 } == true
+    return chord.pending || rimeAPI.get_input(session).map { $0.pointee != 0 } == true || rimeAPI.switcherActive(session)
   }
 
   func publishArchiveMetadata() {
     separateInsertion()
     InputArchiveEngine.shared.publishMetadata { key, value in
-      guard session != 0 else { return }
-      key.withCString { keyPointer in
-        value.withCString { valuePointer in
-          rimeAPI.set_property(session, keyPointer, valuePointer)
-        }
-      }
-    }
-  }
-
-  func archiveOperation(for event: NSEvent) -> String {
-    if event.type == .flagsChanged {
-      return "flags"
-    }
-    if event.modifierFlags.contains(.command) {
-      return "command"
-    }
-    switch event.keyCode {
-    case 51:
-      return "backspace"
-    case 49:
-      return "space"
-    case 53:
-      return "escape"
-    case 18, 19, 20, 21, 23, 22, 26, 28, 25, 29:
-      return "number_select"
-    default:
-      return "key_update"
+      if session != 0 { rimeAPI.set_property(session, key, value) }
     }
   }
 }
@@ -601,7 +573,7 @@ private extension SquirrelInputController {
     engine.beginAction(name, eventTimestamp: event?.timestamp)
     let prior = Self.action?.operation
     if Self.action == nil { Self.action = CompositionAction(self) }
-    let operation = event.map(archiveOperation(for:)) ?? name
+    let operation = event.map(SquirrelKeycode.archiveOperation(for:)) ?? name
     Self.action?.operation = operation
     engine.notePendingOperation(operation)
     return prior
@@ -726,14 +698,16 @@ private extension SquirrelInputController {
         return
       }
     }
-    // Finish the outgoing chord in its own session. A release can both
-    // commit text directly and leave a new raw spelling behind.
-    var delivery = text
-    if chord.pending {
-      releaseChord()
-      delivery = rimeAPI.takeCommittedText(session) ?? ""
-      if let input = rimeAPI.get_input(session) { delivery += String(cString: input) }
+    // Exit a menu only after verifying its owner. Both the switcher and
+    // a pending chord can conceal text from the initial get_input call.
+    guard rimeAPI.dismissSwitcher(session) else {
+      abandonSwitcher(schema: schema)
+      show(preedit: "", selRange: NSRange(location: 0, length: 0), caretPos: 0)
+      return
     }
+    if chord.pending { releaseChord() }
+    var delivery = rimeAPI.takeCommittedText(session) ?? ""
+    if let input = rimeAPI.get_input(session) { delivery += String(cString: input) }
     // The pending spelling has been copied. Consume it before insertText
     // can recursively finalize it or start the client's next composition.
     compositionRevision &+= 1
@@ -748,12 +722,19 @@ private extension SquirrelInputController {
     }
   }
 
+  // A custom binding may intercept both cancel keys. Never transfer
+  // the inaccessible underlying session to another client.
+  func abandonSwitcher(schema: String) {
+    destroySession()
+    retirePresentation()
+    noteUnavailable(schema: schema)
+  }
+
   func discardUnavailable(schema: String) {
     cancelRollingCommit()
-    if chord.pending {
-      releaseChord()
-      _ = rimeAPI.takeCommittedText(session)
-    }
+    guard rimeAPI.dismissSwitcher(session) else { return abandonSwitcher(schema: schema) }
+    if chord.pending { releaseChord() }
+    _ = rimeAPI.takeCommittedText(session)
     compositionRevision &+= 1
     rimeAPI.clear_composition(session)
     retirePresentation()
@@ -847,6 +828,7 @@ private extension SquirrelInputController {
   }
 
   func onChordTimer(_ timer: Timer) {
+    guard !rimeAPI.switcherActive(session) else { return }
     let target = composition
     let eligible = validatesClient()
     // A new chord can start while IMK resolves the old destination.
@@ -966,9 +948,7 @@ private extension SquirrelInputController {
       if plan.refreshInline {
         refreshInlinePresentation()
         if let reportBundleID = NSApp.squirrelAppDelegate.config?.getBool("unsafe/report_bundleid"), reportBundleID {
-          currentApp.withCString { name in
-            rimeAPI.set_property(session, "client_app", name)
-          }
+          rimeAPI.set_property(session, "client_app", currentApp)
         }
       }
     }
@@ -1009,6 +989,7 @@ private extension SquirrelInputController {
     let handled = rimeAPI.process_key(session, Int32(rimeKeycode), Int32(rimeModifiers))
 
     if handled {
+      if schemaId == ".default" || rimeAPI.switcherActive(session) { return handled }
       if SquirrelKeycode.isChordingKey(rimeKeycode) && rimeAPI.get_option(session, "_chord_typing") {
         let duration = NSApp.squirrelAppDelegate.config?.getDouble("chord_duration") ?? 0
         chord.add(rimeKeycode, modifiers: rimeModifiers, duration: duration) { [weak self] in self?.onChordTimer($0) }
@@ -1041,7 +1022,7 @@ private extension SquirrelInputController {
 
 private extension SquirrelInputController {
   // Preserve reserved comment marks when librime requests a UI-only refresh.
-  func rimeUpdate(refresh: Bool = false, clearReservedComments: Bool = true, deleting: Bool = false) {
+  func rimeUpdate(refresh: Bool = false, clearReservedComments: Bool = true, deleting: Bool = false, restoring: Bool = false) {
     separateInsertion()
     presentationRevision &+= 1
     // Invalidate the previous menu before any client call can pump
@@ -1052,7 +1033,10 @@ private extension SquirrelInputController {
     if clearReservedComments {
       specialCommentIndices = [:]
     }
-    let committed = rimeAPI.takeCommittedText(session)
+    if chord.pending && schemaId == ".default" && !rimeAPI.switcherActive(session) {
+      releaseChord()
+    }
+    let committed = restoring ? nil : rimeAPI.takeCommittedText(session)
     // A UI-only redraw can supersede a menu without replacing its
     // spelling. Equal strings after a real edit are still distinct.
     if !refresh || committed != nil { compositionRevision &+= 1 }
@@ -1083,12 +1067,14 @@ private extension SquirrelInputController {
       // Observe the engine page before a client callback can hide it,
       // replace the composition or finalize Rime. Exclusion of an unseen
       // prefix must survive a later return to ordinary input.
-      InputArchiveEngine.shared.observe(InputArchiveSnapshot(
-        schemaId: status.schema, preedit: raw.text, candidates: candidates, comments: comments,
-        highlighted: highlightedIndex, page: page, lastPage: lastPage,
-        caretUTF16: raw.caret, inputLength: raw.text.utf8.count,
-        application: currentApp, clientPresent: client != nil, operation: ""
-      ))
+      if !restoring {
+        InputArchiveEngine.shared.observe(InputArchiveSnapshot(
+          schemaId: status.schema, preedit: raw.text, candidates: candidates, comments: comments,
+          highlighted: highlightedIndex, page: page, lastPage: lastPage,
+          caretUTF16: raw.caret, inputLength: raw.text.utf8.count,
+          application: currentApp, clientPresent: client != nil, operation: ""
+        ))
+      }
 
       // A client can trigger global cleanup in setMarkedText or attributes.
       // Route it to this composition before either call.
@@ -1115,11 +1101,13 @@ private extension SquirrelInputController {
     } else {
       // No context remains after this key. Clear the panel now, but do not wait
       // for window-server removal; deactivation still hides immediately.
-      InputArchiveEngine.shared.observe(InputArchiveSnapshot(
-        schemaId: status.schema, preedit: "", candidates: [], comments: [],
-        highlighted: 0, page: 0, lastPage: true, caretUTF16: 0, inputLength: 0,
-        application: currentApp, clientPresent: client != nil, operation: ""
-      ))
+      if !restoring {
+        InputArchiveEngine.shared.observe(InputArchiveSnapshot(
+          schemaId: status.schema, preedit: "", candidates: [], comments: [],
+          highlighted: 0, page: 0, lastPage: true, caretUTF16: 0, inputLength: 0,
+          application: currentApp, clientPresent: client != nil, operation: ""
+        ))
+      }
       hidePalettes(immediately: false)
     }
   }

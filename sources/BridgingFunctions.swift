@@ -13,6 +13,23 @@ protocol DataSizeable {
 }
 
 extension RimeApi_stdbool {
+  // The built-in switcher owns a separate .default context. Its input
+  // is empty while the underlying engine can still own a spelling.
+  func switcherActive(_ session: RimeSessionId) -> Bool {
+    session != 0 && get_option(session, "dumb") && currentSchema(session) == ".default"
+  }
+
+  func dismissSwitcher(_ session: RimeSessionId) -> Bool {
+    guard switcherActive(session) else { return true }
+    _ = process_key(session, XK_Escape, 0)
+    if switcherActive(session) {
+      // A configured Escape hotkey cycles the menu. The switcher also
+      // accepts Shift+Escape to dismiss it without picking a schema.
+      _ = process_key(session, XK_Escape, Int32(kShiftMask.rawValue))
+    }
+    return !switcherActive(session)
+  }
+
   func setLayout(_ session: RimeSessionId, linear: Bool, vertical: Bool) {
     if linear != get_option(session, "_linear") { set_option(session, "_linear", linear) }
     if vertical != get_option(session, "_vertical") { set_option(session, "_vertical", vertical) }
