@@ -3,6 +3,7 @@
 //  Squirrel
 //
 
+import CoreFoundation
 import Foundation
 
 @main
@@ -34,8 +35,8 @@ enum RollingCommitProbe {
 
     var state = RollingCommit()
     func resolve(_ ticket: String, at target: RollingCommit.Destination, markedRange: NSRange, now: TimeInterval,
-                 refined: Bool = false) -> RollingCommit.Decision {
-      state.resolve(ticket, at: target, markedRange: markedRange, now: now, refined: refined)
+                 signal: RollingCommit.Signal = .ready) -> RollingCommit.Decision {
+      state.resolve(ticket, at: target, markedRange: markedRange, now: now, signal: signal)
     }
     let interrupted = state.generation
     state.cancel()
@@ -70,22 +71,23 @@ enum RollingCommitProbe {
     func request(_ ticket: String, canExtend: Bool = true) {
       precondition(state.request(ticket, at: source, markedRange: marked, canExtend: canExtend, after: state.generation))
     }
-    func result(_ ticket: String, _ time: TimeInterval, refined: Bool = false) -> RollingCommit.Decision {
-      resolve(ticket, at: source, markedRange: marked, now: time, refined: refined)
+    func result(_ ticket: String, _ time: TimeInterval, signal: RollingCommit.Signal = .ready) -> RollingCommit.Decision {
+      resolve(ticket, at: source, markedRange: marked, now: time, signal: signal)
     }
     // A slow start followed by consecutive fast reads at xia and xian.
     for instant in [10.0, 10.75, 10.81] { letter(instant) }
     request("1 7")
     precondition(result("1 7", 10.83) == .refine)
     precondition(result("1 7", 10.84) == .ignore, "duplicate first read")
-    precondition(result("1 7", 10.85, refined: true) == .ignore, "still typing")
+    precondition(result("1 7", 10.85, signal: .refined) == .drainInput)
     letter(10.87) // n
     request("1 8")
-    precondition(result("1 8", 10.88, refined: true) == .ignore, "unsolicited second read")
+    precondition(result("1 7", 10.88, signal: .idle) == .ignore, "new key before idle")
+    precondition(result("1 8", 10.88, signal: .refined) == .ignore, "unsolicited second read")
     precondition(result("1 8", 10.91) == .refine, "previous result preserved cadence")
     letter(10.93) // g
     request("1 9", canExtend: false)
-    precondition(result("1 8", 10.95, refined: true) == .ignore, "superseded by g")
+    precondition(result("1 8", 10.95, signal: .refined) == .ignore, "superseded by g")
     precondition(result("1 9", 10.96) == .finish, "closed spelling")
     for instant in [20.0, 20.05, 20.10, 20.15] { letter(instant) }
     request("1 10")
@@ -95,22 +97,53 @@ enum RollingCommitProbe {
     request("1 11")
     precondition(result("1 11", 21.22) == .refine)
     precondition(result("1 11", 21.26) == .ignore, "duplicate after the break")
-    precondition(result("1 11", 21.26, refined: true) == .finish, "second read after a break")
-    precondition(result("1 11", 21.27, refined: true) == .ignore)
+    precondition(result("1 11", 21.26, signal: .refined) == .finish, "second read after a break")
+    precondition(result("1 11", 21.27, signal: .refined) == .ignore)
     letter(21.30)
     request("1 12")
     precondition(result("1 12", 21.31) == .refine)
     precondition(resolve("1 12", at: source, markedRange: NSRange(location: 11, length: 3),
-                         now: 21.45, refined: true) == .ignore, "moved during refinement")
+                         now: 21.45, signal: .refined) == .ignore, "moved during refinement")
     precondition(!state.matches("1 12", at: source))
     letter(21.46)
     request("1 13")
     precondition(result("1 13", 21.47) == .refine)
     state.cancel() // An intervening edit or session recreation breaks the cadence.
-    precondition(result("1 13", 21.90, refined: true) == .ignore)
+    precondition(result("1 13", 21.90, signal: .refined) == .ignore)
     letter(30)
     precondition(state.request("1 14", at: recreated, markedRange: marked, canExtend: true, after: state.generation))
     precondition(resolve("1 14", at: recreated, markedRange: marked, now: 30.01) == .finish, "first key of a new session")
+    for instant in [31.0, 31.1, 31.2] { letter(instant) }
+    request("1 15")
+    precondition(result("1 15", 31.21) == .refine)
+    precondition(result("1 15", 31.22, signal: .idle) == .ignore)
+    precondition(result("1 15", 31.23, signal: .refined) == .drainInput)
+    precondition(result("1 15", 31.24, signal: .refined) == .ignore)
+    precondition(resolve("1 15", at: source, markedRange: NSRange(location: 11, length: 3),
+                         now: 31.25, signal: .idle) == .ignore, "moved before idle")
+    precondition(!state.matches("1 15", at: source))
+    letter(31.3)
+    request("1 16")
+    precondition(result("1 16", 31.31) == .refine)
+    precondition(result("1 16", 31.32, signal: .refined) == .drainInput)
+    var completions = 0
+    let cancelled = RollingCommit.afterInputDrains { preconditionFailure("cancelled observer fired") }
+    CFRunLoopObserverInvalidate(cancelled)
+    let active = RollingCommit.afterInputDrains {
+      precondition(result("1 16", 31.33, signal: .idle) == .finish)
+      completions += 1
+      CFRunLoopStop(CFRunLoopGetMain())
+    }
+    precondition(active != nil && completions == 0)
+    CFRunLoopRunInMode(.defaultMode, 0.01, false)
+    CFRunLoopRunInMode(.defaultMode, 0.01, false)
+    precondition(completions == 1 && result("1 16", 31.34, signal: .idle) == .ignore)
+    letter(31.4)
+    request("1 17")
+    precondition(result("1 17", 31.41) == .refine)
+    precondition(result("1 17", 31.42, signal: .refined) == .drainInput)
+    state.cancel() // Manual selection, dismissal or focus change.
+    precondition(result("1 17", 31.43, signal: .idle) == .ignore)
     print("Rolling commit handoff passed")
   }
 }

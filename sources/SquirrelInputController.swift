@@ -23,6 +23,7 @@ final class SquirrelInputController: IMKInputController {
 
   private var pendingArchiveCommit: PendingArchiveCommit?
   private var rollingCommit = RollingCommit()
+  private var rollingIdleObserver: CFRunLoopObserver?
   private var lastModifiers: NSEvent.ModifierFlags = .init()
   private var session: RimeSessionId = 0
   private var schemaId: String = ""
@@ -440,6 +441,10 @@ final class SquirrelInputController: IMKInputController {
 
 extension SquirrelInputController {
   func cancelRollingCommit() {
+    if let observer = rollingIdleObserver {
+      CFRunLoopObserverInvalidate(observer)
+      rollingIdleObserver = nil
+    }
     rollingCommit.cancel()
   }
 
@@ -488,18 +493,24 @@ extension SquirrelInputController {
     rimeAPI.set_property(session, "rolling_commit_project", ticket)
   }
 
-  func finishRollingCommit(_ ticket: String, for sessionId: RimeSessionId, received: TimeInterval, refined: Bool) {
+  func finishRollingCommit(_ ticket: String, for sessionId: RimeSessionId, received: TimeInterval, signal: RollingCommit.Signal) {
     guard session == sessionId, let client, let destination = rollingDestination,
           rollingCommit.matches(ticket, at: destination) else { return }
     let marked = client.markedRange()
     let bundle = client.bundleIdentifier()
     let target = AppRetarget.resolveApp(bundleIdentifier: bundle, currentApp: currentApp, nextUnknownIndex: Self.unknownAppCnt)
     guard !target.appChanged, rollingDestination == destination else { return }
-    switch rollingCommit.resolve(ticket, at: destination, markedRange: marked, now: received, refined: refined) {
+    switch rollingCommit.resolve(ticket, at: destination, markedRange: marked, now: received, signal: signal) {
     case .ignore:
       return
     case .refine:
       rimeAPI.set_property(session, "rolling_commit_refine", ticket)
+      return
+    case .drainInput:
+      rollingIdleObserver = RollingCommit.afterInputDrains { [weak self] in
+        self?.rollingIdleObserver = nil
+        self?.finishRollingCommit(ticket, for: sessionId, received: ProcessInfo.processInfo.systemUptime, signal: .idle)
+      }
       return
     case .finish:
       break

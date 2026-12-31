@@ -3,13 +3,18 @@
 //  Squirrel
 //
 
+import CoreFoundation
 import Foundation
 
 /// One outstanding read for a displayed Rime menu. The plugin owns the word
 /// boundaries and candidate. This handoff contains neither text nor a timer.
 struct RollingCommit {
   enum Decision {
-    case ignore, refine, finish
+    case ignore, refine, drainInput, finish
+  }
+
+  enum Signal {
+    case ready, refined, idle
   }
 
   struct Destination: Equatable {
@@ -25,7 +30,7 @@ struct RollingCommit {
     let destination: Destination
     let marked: NSRange
     let canExtend: Bool
-    var refining = false
+    var expected = Signal.ready
   }
 
   private var pending: Request?
@@ -35,6 +40,17 @@ struct RollingCommit {
   mutating func cancel() {
     generation &+= 1
     pending = nil
+  }
+
+  // The current main-loop turn can still deliver edits queued during the
+  // read. Observe its natural end once, without a timer or a polling loop.
+  static func afterInputDrains(_ action: @escaping @MainActor () -> Void) -> CFRunLoopObserver? {
+    let activity = CFRunLoopActivity.beforeWaiting.rawValue
+    guard let observer = CFRunLoopObserverCreateWithHandler(nil, activity, false, 0, { _, _ in
+      MainActor.assumeIsolated { action() }
+    }) else { return nil }
+    CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .defaultMode)
+    return observer
   }
 
   static func canRequest(handled: Bool, key: UInt32, modifiers: UInt32) -> Bool {
@@ -77,19 +93,20 @@ struct RollingCommit {
   // Only a new event interrupts the cadence. Consuming a result between two
   // keystrokes must not make the next key look like a fresh session.
   mutating func resolve(_ ticket: String, at destination: Destination, markedRange: NSRange,
-                        now: TimeInterval, refined: Bool) -> Decision {
+                        now: TimeInterval, signal: Signal) -> Decision {
     guard var request = pending, matches(ticket, at: destination),
-          request.refining == refined else { return .ignore }
+          request.expected == signal else { return .ignore }
     pending = nil
     guard request.marked == markedRange else { return .ignore }
+    if signal == .idle { return .finish }
     // For an open spelling (youxian → youxiang), use a fast answer to
-    // prepare the next clause. Only another real result can finish it.
+    // prepare the next clause. If that read is fast too, let the current
+    // input turn drain before checking the client and mark one last time.
     if request.canExtend, let lastLetter, !intervals.isEmpty,
        now - lastLetter.time <= intervals.sorted()[(intervals.count - 1) / 2] {
-      guard !refined else { return .ignore }
-      request.refining = true
+      request.expected = signal == .ready ? .refined : .idle
       pending = request
-      return .refine
+      return signal == .ready ? .refine : .drainInput
     }
     return .finish
   }

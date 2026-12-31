@@ -295,9 +295,9 @@ private func notificationHandler(contextObject: UnsafeMutableRawPointer?, sessio
     // Service::Notify holds its lock until this handler returns. Reenter Rime
     // on the next main queue turn, after any intervening input can cancel.
     let received = ProcessInfo.processInfo.systemUptime
-    let refined = messageType == "rolling_commit_refined"
+    let signal: RollingCommit.Signal = messageType == "rolling_commit_refined" ? .refined : .ready
     DispatchQueue.main.async { [weak delegate] in
-      delegate?.panel?.inputController?.finishRollingCommit(ticket, for: sessionId, received: received, refined: refined)
+      delegate?.panel?.inputController?.finishRollingCommit(ticket, for: sessionId, received: received, signal: signal)
     }
     return
   } else if messageType == "property", let messageValue = messageValue,
