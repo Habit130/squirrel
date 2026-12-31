@@ -22,7 +22,9 @@ final class SquirrelInputController: IMKInputController {
   // A shortcut cancels a read without producing a new composition.
   // Invalidate a pending display only on a refresh or a change of target.
   private var presentationRevision: UInt = 0
+  private var paletteRevision: UInt = 0
   private var insertingObservedText = false
+  private var parkedObservation: ObservationOwner?
   private var presentation: CompositionPresentation {
     CompositionPresentation(revision: presentationRevision, session: session,
                             client: client.map(ObjectIdentifier.init), application: currentApp)
@@ -216,6 +218,7 @@ final class SquirrelInputController: IMKInputController {
   override init!(server: IMKServer!, delegate: Any!, client: Any!) {
     self.client = client as? IMKTextInput
     super.init(server: server, delegate: delegate, client: client)
+    NSApp.squirrelAppDelegate.inputControllers.add(self)
     createSession()
 
     NotificationCenter.default.addObserver(
@@ -275,10 +278,11 @@ final class SquirrelInputController: IMKInputController {
     case .commitOnce(let text):
       commitRawFinalization(text, schema: currentOperationSchema())
     case .unavailableClient:
-      if ownsObservation { InputArchiveEngine.shared.recordUnavailable(schema: currentOperationSchema()) }
+      noteUnavailable(schema: currentOperationSchema())
       preedit = ""
       hidePalettes()
     case .clearLocalState:
+      parkedObservation = nil
       preedit = ""
       hidePalettes()
     }
@@ -297,7 +301,7 @@ final class SquirrelInputController: IMKInputController {
   }
 
   override func hidePalettes() {
-    presentationRevision &+= 1
+    paletteRevision &+= 1
     cancelRollingCommit()
     hidePalettes(immediately: true)
   }
@@ -331,6 +335,7 @@ final class SquirrelInputController: IMKInputController {
       // Empty pending input is not an unavailable client. Close the boundary
       // without opening a process or persisting a terminal.
       if observing { InputArchiveEngine.shared.noteEmptyInputBoundary() }
+      parkedObservation = nil
       rimeAPI.clear_composition(session)
     }
   }
@@ -478,6 +483,8 @@ extension SquirrelInputController {
   private func beginRollingEvent() {
     if Self.activeController !== self {
       if let previous = Self.observationController, previous !== self {
+        previous.parkedObservation = previous.insertingObservedText ? nil : ObservationOwner()
+        InputArchiveEngine.shared.noteEmptyInputBoundary()
         InputArchiveEngine.shared.noteContinuityCut("deactivation")
         // A shortcut in the new window may be the only event before
         // deactivation. Retain the old owner for raw finalization only.
@@ -485,12 +492,19 @@ extension SquirrelInputController {
           panel.hide()
         }
       }
-      // Returning to a partially typed word cannot prove that its prefix
-      // was eligible throughout the time another client owned the observer.
+      // Only a continuously eligible composition can resume an observation.
       if NSApp.squirrelAppDelegate.rimeAvailable, session != 0, rimeAPI.find_session(session),
          let input = rimeAPI.get_input(session), input.pointee != 0 {
-        InputArchiveEngine.shared.markCompositionUnobserved()
+        if let parkedObservation, parkedObservation.canResume {
+          let engine = InputArchiveEngine.shared
+          engine.lock.lock()
+          parkedObservation.apply(to: engine)
+          engine.lock.unlock()
+        } else {
+          InputArchiveEngine.shared.markCompositionUnobserved()
+        }
       }
+      parkedObservation = nil
       Self.activeController?.presentationRevision &+= 1
       Self.activeController?.cancelRollingCommit()
       Self.activeController = self
@@ -609,6 +623,77 @@ private extension SquirrelInputController {
   // panel may still route raw text to the client, never restore ownership.
   var ownsObservation: Bool { Self.observationController === self }
 
+  // Keep only the owning identifiers across a transfer. Never save an
+  // input string, a candidate page or permission to write to another binding.
+  struct ObservationOwner {
+    let process, segment, update: String
+    let parent: String?
+    let binding, revision: String?
+    let associated: Bool
+
+    init?() {
+      let engine = InputArchiveEngine.shared
+      guard engine.producer.captureEnabled(), !engine.measurementSuppressed,
+            !InputArchiveSignals.secureEventInputEnabled() else { return nil }
+      let status = engine.producer.localStatus()
+      binding = status["binding_generation"]
+      revision = status["observed_revision"]
+      engine.lock.lock()
+      defer { engine.lock.unlock() }
+      guard engine.processOpen, !engine.compositionUnobserved else { return nil }
+      process = engine.processId
+      segment = engine.segmentId
+      update = engine.updateId
+      parent = engine.parentUpdateId
+      associated = engine.associationValid
+    }
+
+    var canResume: Bool {
+      let engine = InputArchiveEngine.shared
+      let status = engine.producer.localStatus()
+      return engine.producer.captureEnabled() && !engine.measurementSuppressed &&
+        !InputArchiveSignals.secureEventInputEnabled() && status["binding_generation"] == binding &&
+        status["observed_revision"] == revision
+    }
+
+    // Called under the observer lock, only for an eligible, open process.
+    func apply(to engine: InputArchiveEngine) {
+      (engine.processId, engine.segmentId, engine.updateId, engine.parentUpdateId) = (process, segment, update, parent)
+      (engine.processOpen, engine.associationValid, engine.compositionUnobserved) = (true, associated, false)
+    }
+
+    // The engine has one current composition. Run its normal terminal
+    // gates with the interrupted identity, then restore the newer page.
+    // No client call or engine callback occurs inside this scope.
+    func finish(_ terminal: () -> Void) {
+      guard canResume else { return }
+      let engine = InputArchiveEngine.shared
+      engine.lock.lock()
+      let identifiers = (engine.processId, engine.segmentId, engine.updateId, engine.parentUpdateId)
+      let state = (engine.processOpen, engine.associationValid, engine.compositionUnobserved)
+      let page = (engine.lastPreedit, engine.lastInputLength, engine.lastRecordedPreedit)
+      apply(to: engine)
+      engine.lock.unlock()
+      terminal()
+      engine.lock.lock()
+      let loss = engine.segmentId != segment
+      (engine.processId, engine.segmentId, engine.updateId, engine.parentUpdateId) = identifiers
+      (engine.processOpen, engine.associationValid, engine.compositionUnobserved) = state
+      (engine.lastPreedit, engine.lastInputLength, engine.lastRecordedPreedit) = page
+      engine.lock.unlock()
+      if loss { engine.noteContinuityCut("loss") }
+    }
+  }
+
+  func noteUnavailable(schema: String) {
+    if ownsObservation {
+      InputArchiveEngine.shared.recordUnavailable(schema: schema)
+    } else {
+      parkedObservation?.finish { InputArchiveEngine.shared.recordUnavailable(schema: schema) }
+    }
+    parkedObservation = nil
+  }
+
   private var observationIdentity: (String, String, String) {
     let engine = InputArchiveEngine.shared
     engine.lock.lock()
@@ -632,29 +717,39 @@ private extension SquirrelInputController {
     let observing = ownsObservation
     preedit = ""
     guard let client else {
-      if observing { archive.recordUnavailable(schema: schema) }
+      noteUnavailable(schema: schema)
       return
     }
     let identity = observationIdentity
+    let owner = observing ? ObservationOwner() : parkedObservation
+    parkedObservation = nil
     let eligible = schema == InputArchive.supportedSchema && archive.producer.captureEnabled() &&
       !archive.measurementSuppressed && !InputArchiveSignals.secureEventInputEnabled()
     insertingObservedText = observing
     let callStart = InputArchiveClock.now()
     client.insertText(text, replacementRange: .empty)
+    let returned = InputArchiveClock.now()
+    let current = observing && ownsObservation && insertingObservedText && identity.0 == observationIdentity.0
     insertingObservedText = false
-    guard observing, ownsObservation, identity == observationIdentity else { return }
-    archive.noteCommitCall(start: callStart, end: InputArchiveClock.now())
     // Hiding the menu changes the presentation revision alone. The
     // insertion still closes the same observation in that case.
-    guard eligible, session == target.session, self.client === client, currentApp == target.application,
-          NSApp.squirrelAppDelegate.rimeAvailable, currentOperationSchema() == schema else {
-      archive.recordUnknown(schema: "")
-      return
+    let confirmed = eligible && (!current || identity == observationIdentity) &&
+      session == target.session && self.client === client && currentApp == target.application &&
+      NSApp.squirrelAppDelegate.rimeAvailable && currentOperationSchema() == schema
+    func terminal() {
+      archive.noteCommitCall(start: callStart, end: returned)
+      if !confirmed {
+        archive.recordUnknown(schema: "")
+      } else if raw {
+        archive.recordRaw(text, schema: schema)
+      } else {
+        archive.recordCommit(text, schema: schema)
+      }
     }
-    if raw {
-      archive.recordRaw(text, schema: schema)
-    } else {
-      archive.recordCommit(text, schema: schema)
+    if current {
+      terminal()
+    } else if observationIdentity.0 != owner?.process {
+      owner?.finish(terminal)
     }
   }
 
@@ -873,6 +968,7 @@ private extension SquirrelInputController {
   func rimeUpdate(clearReservedComments: Bool = true, deleting: Bool = false) {
     presentationRevision &+= 1
     let update = presentation
+    let palette = paletteRevision
     if clearReservedComments {
       specialCommentIndices = [:]
     }
@@ -945,7 +1041,12 @@ private extension SquirrelInputController {
         if panel.inputController != nil { panel.hide() }
         panel.inputController = self
       }
-      if inlineCandidate && !menu.hidesChoices {
+      // An application may request palette dismissal inside insertText.
+      // A rolling suffix still needs an editable mark, even when the
+      // usual preedit would have been drawn in the dismissed window.
+      if palette != paletteRevision {
+        show(preedit: preedit, selRange: selRange, caretPos: caretPos.utf16Offset(in: preedit))
+      } else if inlineCandidate && !menu.hidesChoices {
         var candidatePreview = preview
         let endOfCandidatePreview = candidatePreview.endIndex
         if inlinePreedit {
@@ -999,7 +1100,7 @@ private extension SquirrelInputController {
       }
 
       // setMarkedText can reenter handle() and publish a newer menu.
-      if update == presentation {
+      if update == presentation && palette == paletteRevision {
         showPanel(menu: menu, preedit: inlinePreedit ? "" : preedit, selRange: selRange, caretPos: caretPos.utf16Offset(in: preedit),
                   candidates: candidates, comments: comments, labels: labels, highlighted: highlightedIndex,
                   page: page, lastPage: lastPage)
@@ -1053,18 +1154,19 @@ private extension SquirrelInputController {
                  highlighted: Int, page: Int, lastPage: Bool) {
     guard let client = client else { return }
     let update = presentation
+    let palette = paletteRevision
     var inputPos = NSRect()
     if !menu.hidesChoices || !preedit.isEmpty {
       client.attributes(forCharacterIndex: 0, lineHeightRectangle: &inputPos)
     }
     // A nested key during the client round-trip owns the new presentation.
-    if update == presentation, let panel = NSApp.squirrelAppDelegate.panel, panel.inputController === self {
+    if update == presentation, palette == paletteRevision, let panel = NSApp.squirrelAppDelegate.panel, panel.inputController === self {
       panel.position = inputPos
       panel.update(preedit: preedit, selRange: selRange, caretPos: caretPos,
                    candidates: menu.hidesChoices ? [] : candidates, comments: menu.hidesChoices ? [] : comments,
                    labels: menu.hidesChoices ? [] : labels, highlighted: highlighted, page: page,
                    lastPage: menu.hidesChoices || lastPage, update: true, collapsed: menu.hidesChoices)
-      if update == presentation && panel.inputController === self {
+      if update == presentation && palette == paletteRevision && panel.inputController === self {
         panel.rollingMenu = menu
       }
       InputArchiveEngine.shared.markEndpoint("panel_update")

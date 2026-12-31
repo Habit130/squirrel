@@ -34,6 +34,9 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
   private(set) var rimeAvailable = false
   private var finalizingSessions = false
   var acceptsInput: Bool { rimeAvailable && !finalizingSessions }
+  // IMK may publish another client's first page before deactivating
+  // the previous one. Panel ownership alone cannot enumerate sessions.
+  let inputControllers = NSHashTable<SquirrelInputController>.weakObjects()
   var config: SquirrelConfig?
   var panel: SquirrelPanel?
   var enableNotifications = false
@@ -374,8 +377,9 @@ private extension SquirrelApplicationDelegate {
   func finalizeStrandedComposition() {
     let currentInputSourceID = SquirrelInstaller.currentInputSourceID() ?? ""
     guard !currentInputSourceID.hasPrefix("im.rime.inputmethod.Squirrel") else { return }
-    if let inputController = panel?.inputController {
-      inputController.deactivateServer(inputController.client())
+    let displayed = panel?.inputController
+    for controller in inputControllers.allObjects {
+      controller.deactivateServer(controller === displayed ? controller.client() : nil)
     }
   }
 
@@ -444,11 +448,16 @@ extension SquirrelApplicationDelegate: CompositionFinalizationHost {
   }
 
   func applyCompositionFinalization(_ plan: CompositionFinalizationPlan) {
-    if let controller = panel?.inputController {
-      controller.applyCompositionFinalization(plan)
-      return
+    let displayed = panel?.inputController
+    let controllers = inputControllers.allObjects
+    displayed?.applyCompositionFinalization(plan)
+    for controller in controllers where controller !== displayed {
+      // Earlier insertions may have reentered deactivation. Plan from
+      // each session's actual remaining spelling immediately before use.
+      let state = controller.compositionFinalizationState(rimeAvailable: rimeAvailable)
+      controller.applyCompositionFinalization(CompositionFinalization.plan(for: state))
     }
-    if plan.hidePanel {
+    if displayed == nil && plan.hidePanel {
       panel?.hide()
     }
   }
