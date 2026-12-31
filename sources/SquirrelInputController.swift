@@ -15,9 +15,7 @@ final class SquirrelInputController: IMKInputController {
 
   private weak var client: IMKTextInput?
   private weak var closingClient: IMKTextInput?
-  private weak var rawDestination: IMKTextInput?
-  private var resolvingRaw: CompositionPresentation?
-  private var clientBound = false
+  private var resolvingRaw: (target: CompositionPresentation, mode: Bool?)?
   private let rimeAPI: RimeApi_stdbool = rime_get_api_stdbool().pointee
   private var preedit: String = ""
   private var selRange: NSRange = .empty
@@ -59,11 +57,11 @@ final class SquirrelInputController: IMKInputController {
     // After insertText the same active client can start a new one.
     let receiver = sender as? IMKTextInput ?? client
     if let receiver, receiver === closingClient ||
-      (receiver === rawDestination && (Self.activeController !== self || resolvingRaw == composition)) { return false }
+      (ObjectIdentifier(receiver) == resolvingRaw?.target.client &&
+       (Self.activeController !== self || resolvingRaw?.target == composition)) { return false }
     let resuming = Self.activeController !== self
-    let binding = receiver === client && clientBound && session != 0 ? composition : nil
     var generation = rollingCommit.generation
-    return dispatch.handle(for: receiver.map(ObjectIdentifier.init), boundTo: binding, check: {
+    return dispatch.handle(for: receiver.map(ObjectIdentifier.init), check: {
       guard beginRollingEvent(for: sender) else { return false }
       if session == 0 || !rimeAPI.find_session(session) { createSession() }
       guard session != 0 else { return false }
@@ -276,6 +274,7 @@ final class SquirrelInputController: IMKInputController {
 
   override func commitComposition(_ sender: Any!) {
     guard ownsClient(sender) else { return }
+    dispatch.cancel { $0 == composition.client }
     presentationRevision &+= 1
     cancelRollingCommit()
     guard NSApp.squirrelAppDelegate.rimeAvailable, session != 0 else { return }
@@ -409,7 +408,6 @@ extension SquirrelInputController {
       InputArchiveEngine.shared.noteContinuityCut("retarget")
     }
     client = incoming
-    clientBound = false
     return true
   }
 
@@ -692,19 +690,16 @@ private extension SquirrelInputController {
   }
 
   func commitRawFinalization(_ text: String, schema: String) {
-    let previous = rawDestination
-    rawDestination = client
-    defer { rawDestination = previous }
+    let target = composition
+    let previous = resolvingRaw
+    resolvingRaw = (target, previous?.target == target ? previous?.mode : nil)
+    defer { resolvingRaw = previous }
     separateInsertion()
     if let client {
       // The same proxy may now address another app. A previous key's
       // check cannot authorize this delivery. Looking up the app can
       // itself close this spelling, start another or tear down Rime.
-      let target = composition
-      let resolving = resolvingRaw
-      resolvingRaw = target
       let bundle = chord.checkingDestination { client.bundleIdentifier() }
-      resolvingRaw = resolving
       guard target == composition, NSApp.squirrelAppDelegate.rimeAvailable,
             rimeAPI.find_session(session), let input = rimeAPI.get_input(session),
             String(cString: input) == text else { return }
@@ -728,6 +723,7 @@ private extension SquirrelInputController {
     // can recursively finalize it or start the client's next composition.
     compositionRevision &+= 1
     rimeAPI.clear_composition(session)
+    if let mode = resolvingRaw?.mode { rimeAPI.set_option(session, "ascii_mode", mode) }
     hidePalettes()
     if delivery.isEmpty {
       if ownsObservation { InputArchiveEngine.shared.noteEmptyInputBoundary() }
@@ -920,7 +916,6 @@ private extension SquirrelInputController {
     // The client, session and composition revision must still match.
     if !identity.appChanged { target.application = identity.name }
     guard stillActive(target) else { return false }
-    clientBound = true
     if !identity.appChanged, appliedAppOptions != nil, session != 0 {
       currentApp = identity.name
       Self.unknownAppCnt = identity.nextUnknownIndex
@@ -1001,6 +996,9 @@ private extension SquirrelInputController {
   }
 
   func processKey(_ rimeKeycode: UInt32, modifiers rimeModifiers: UInt32) -> Bool {
+    // Raw delivery can close a switcher without drawing another page.
+    // Its cached schema cannot own the next client's first chord.
+    if schemaId == ".default" && !rimeAPI.switcherActive(session) { schemaId = "" }
     publishArchiveMetadata()
     if let panel = NSApp.squirrelAppDelegate.panel {
       rimeAPI.setLayout(session, linear: panel.linear, vertical: panel.vertical)
@@ -1182,7 +1180,9 @@ private extension SquirrelInputController {
     cancelRollingCommit()
     guard let enableASCII = notification.object as? Bool else { return }
     guard NSApp.squirrelAppDelegate.acceptsInput, session != 0 && rimeAPI.find_session(session) else { return }
-
+    // Dismissing the switcher or releasing a chord can reveal a different
+    // spelling. Let the raw delivery collect it before changing mode.
+    if resolvingRaw?.target == composition { resolvingRaw?.mode = enableASCII; return }
     if hasPendingInput && !validatesClient() { return }
     guard rimeAPI.dismissSwitcher(session) else { return }
     if chord.pending { releaseChord() }

@@ -26,14 +26,12 @@ struct CompositionPresentation: Equatable {
 final class KeyDispatch {
   private final class Entry {
     let client: ObjectIdentifier?
-    let original: CompositionPresentation?
     let perform: () -> Bool
     var destination: CompositionPresentation?
     var result: Bool?
 
-    init(_ client: ObjectIdentifier?, _ target: CompositionPresentation?, perform: @escaping () -> Bool) {
+    init(_ client: ObjectIdentifier?, perform: @escaping () -> Bool) {
       self.client = client
-      original = target
       self.perform = perform
     }
   }
@@ -48,9 +46,9 @@ final class KeyDispatch {
     }
   }
 
-  func handle(for client: ObjectIdentifier?, boundTo original: CompositionPresentation?, check: () -> Bool,
+  func handle(for client: ObjectIdentifier?, check: () -> Bool,
               active: () -> CompositionPresentation?, perform: @escaping () -> Bool) -> Bool {
-    let key = Entry(client, original, perform: perform)
+    let key = Entry(client, perform: perform)
     waiting.append(key)
     let valid = check()
     if let result = key.result { return result }
@@ -59,10 +57,11 @@ final class KeyDispatch {
       return false
     }
 
-    // A key addressed to a new client has no binding yet. It cannot
-    // inherit the previous app or cross a later change of client.
+    // Even the same proxy can now represent another app. The first
+    // successful lookup binds all pending keys for this client once.
+    // A later lookup must never transfer an already bound key.
     for entry in waiting where entry.client == client && entry.destination == nil {
-      if entry === key || entry.original == nil || entry.original == target { entry.destination = target }
+      entry.destination = target
     }
     while key.result == nil && !waiting.isEmpty {
       // Detach before calling the engine. A marked-text callback may

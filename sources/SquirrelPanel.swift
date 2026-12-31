@@ -81,6 +81,7 @@ final class SquirrelPanel: NSPanel {
   private var labels: [String] = .init()
   private var index: Int = 0
   private var cursorIndex: Int = 0
+  private var trackingScroll = false
   private var scrollDirection: CGVector = .zero
   private var scrollTime: Date = .distantPast
   private var page: Int = 0
@@ -178,17 +179,26 @@ final class SquirrelPanel: NSPanel {
         update(preedit: preedit, selRange: selRange, caretPos: caretPos, candidates: candidates, comments: comments, labels: labels, highlighted: index, page: page, lastPage: lastPage, update: false)
       }
     case .scrollWheel:
+      // A trackpad can keep sending deltas after the menu changed.
+      // Only the page that saw the gesture begin may consume them.
+      if event.phase == .began { trackingScroll = true }
+      if event.phase == .cancelled {
+        trackingScroll = false
+        scrollDirection = .zero
+      }
+      guard trackingScroll || (event.phase.isEmpty && event.momentumPhase.isEmpty) else { break }
       inputController?.cancelRollingCommit()
       if event.phase == .began {
         scrollDirection = .zero
-      } else if event.phase == .ended || (event.phase == .init(rawValue: 0) && event.momentumPhase != .init(rawValue: 0)) {
+      } else if event.phase == .ended || (event.phase.isEmpty && !event.momentumPhase.isEmpty) {
+        trackingScroll = false
         if abs(scrollDirection.dx) > abs(scrollDirection.dy) && abs(scrollDirection.dx) > 10 {
           _ = inputController?.page(up: (scrollDirection.dx < 0) == vertical)
         } else if abs(scrollDirection.dx) < abs(scrollDirection.dy) && abs(scrollDirection.dy) > 10 {
           _ = inputController?.page(up: scrollDirection.dy > 0)
         }
         scrollDirection = .zero
-      } else if event.phase == .init(rawValue: 0) && event.momentumPhase == .init(rawValue: 0) {
+      } else if event.phase.isEmpty && event.momentumPhase.isEmpty {
         if scrollTime.timeIntervalSinceNow < -1 {
           scrollDirection = .zero
         }
@@ -217,6 +227,7 @@ final class SquirrelPanel: NSPanel {
   func resetInteraction() {
     published = nil
     pressed = nil
+    trackingScroll = false
     scrollDirection = .zero
   }
 

@@ -312,6 +312,7 @@ enum InputArchiveFrontendHarness {
     checkUntrackedFlag(first)
     checkWindowReturn(first, second, other)
     checkMenuPublication(first)
+    checkScrollOwnership(first)
     checkNestedKeys(first)
     checkKeysDuringTransfer(first, other)
     checkSwitcher(first, other, delegate)
@@ -337,6 +338,22 @@ enum InputArchiveFrontendHarness {
            "same-window keys were reordered")
     first.commitComposition(client)
     expect(client.inserts == ["niha"], "ordered keys lost or repeated")
+
+    let bundle = client.bundle
+    for prefix in ["", "ni"] {
+      client.reset()
+      type(prefix)
+      client.bundle = "org.rime.rebound"
+      client.bundleBarrier = {
+        expect(first.handle(keyEvent(keyCode: 0, characters: "a", flags: []), client: client),
+               "nested key passed through on a reused proxy")
+      }
+      expect(first.handle(letter, client: client), "first key passed through on a reused proxy")
+      first.commitComposition(client)
+      expect(client.inserts == ["ha"], "a reused proxy reordered new keys or received old text")
+      client.bundle = bundle
+      first.activateServer(client)
+    }
 
     client.reset()
     type("ni")
@@ -398,7 +415,7 @@ enum InputArchiveFrontendHarness {
   static func checkSwitcher(_ first: SquirrelInputController, _ other: RecordingTextClient,
                             _ delegate: SquirrelApplicationDelegate) {
     let bundle = client.bundle
-    for action in ["commit", "deactivate", "replace", "switch", "rebound", "missing", "empty", "escape"] {
+    for action in ["commit", "deactivate", "replace", "switch", "rebound", "missing", "empty", "escape", "toggle"] {
       client.bundle = bundle
       first.activateServer(client)
       client.reset()
@@ -410,6 +427,12 @@ enum InputArchiveFrontendHarness {
              "test menu did not conceal the spelling")
       let marks = client.marked.count
       switch action {
+      case "toggle":
+        client.bundleBarrier = {
+          NotificationCenter.default.post(name: .init("SquirrelSetASCIIModeNotification"), object: false)
+        }
+        first.deactivateServer(client)
+        expect(!first.compositionFinalizationState(rimeAvailable: true).hasClient, "mode change prevented deactivation")
       case "deactivate": first.deactivateServer(client)
       case "switch": delegate.finalizeStrandedComposition(inputSourceID: "com.apple.keylayout.ABC")
       case "rebound", "replace", "missing":
@@ -436,6 +459,31 @@ enum InputArchiveFrontendHarness {
              first.compositionFinalizationState(rimeAvailable: true).pendingInput == "",
              "switcher left hidden input on " + action)
     }
+    client.reset()
+  }
+
+  static func checkScrollOwnership(_ first: SquirrelInputController) {
+    first.activateServer(client)
+    type("ni")
+    sendKey(125, "\u{f701}")
+    guard let panel = NSApp.squirrelAppDelegate.panel else { return fail("missing panel") }
+    func scroll(_ phase: CGScrollPhase, _ amount: Int32 = 0) {
+      guard let wheel = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                                wheel1: amount, wheel2: 0, wheel3: 0) else { return fail("missing scroll") }
+      wheel.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(phase.rawValue))
+      if let event = NSEvent(cgEvent: wheel) { panel.sendEvent(event) }
+    }
+    expect(panel.fixturePage == 0 && !panel.fixtureLastPage, "fixture has no second page")
+    scroll(.began)
+    sendKey(125, "\u{f701}")
+    scroll(.changed, -32)
+    scroll(.ended)
+    expect(panel.fixturePage == 0, "old gesture paged a new menu")
+    scroll(.began)
+    scroll(.changed, -32)
+    scroll(.ended)
+    expect(panel.fixturePage == 1, "new gesture did not page")
+    clearComposition()
     client.reset()
   }
 
@@ -508,8 +556,16 @@ enum InputArchiveFrontendHarness {
     first.activateServer(client)
     expect(first.archiveSelectSchema("other_schema"), "missing test chord schema")
     defer { expect(first.archiveSelectSchema("luna_pinyin"), "could not restore pinyin") }
+    // Closing the switcher during raw delivery does not publish a new
+    // page. Its cached schema must not swallow the next chord's release.
+    sendKey(118, "\u{f707}")
+    first.commitComposition(client)
+    sendKey(0, "a")
+    sendKey(11, "b")
+    first.commitComposition(client)
+    expect(client.inserts == ["i"], "a closed switcher split the next chord")
     let key = keyEvent(keyCode: 11, characters: "b", flags: [])
-    for action in ["replace", "deactivate", "missing", "rebound", "toggle", "toggleDeactivate"] {
+    for action in ["replace", "deactivate", "missing", "rebound", "toggle", "toggleDeactivate", "duringLookup"] {
       client.reset()
       other.reset()
       first.activateServer(client)
@@ -519,6 +575,11 @@ enum InputArchiveFrontendHarness {
         sendKey(118, "\u{f707}")
         expect(first.currentOperationSchema() == ".default", "missing switcher over chord")
         NotificationCenter.default.post(name: .init("SquirrelSetASCIIModeNotification"), object: false)
+      }
+      if action == "duringLookup" {
+        client.bundleBarrier = {
+          NotificationCenter.default.post(name: .init("SquirrelSetASCIIModeNotification"), object: false)
+        }
       }
       if action == "deactivate" || action == "toggleDeactivate" { first.deactivateServer(client) }
       if action == "missing" { first.archiveSetClientForFixture(nil) }
