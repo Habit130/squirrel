@@ -51,9 +51,23 @@ extension InputArchiveFrontendHarness {
     client.reset()
     type("nihao")
     let next = first.archiveSessionProperty("rolling_commit_offer")
-    // The first read schedules delivery. The final bundle query moves the
-    // mark without an intervening key or a different application identity.
-    client.bundleBarrier = { client.bundleBarrier = { location += 1 } }
+    // Bracket the order-zero delivery observer. A duplicate or refined
+    // read can add more client queries before this run loop phase.
+    var draining = false
+    let activity = CFRunLoopActivity.beforeWaiting.rawValue
+    let start = CFRunLoopObserverCreateWithHandler(nil, activity, true, -1) { _, _ in draining = true }
+    let end = CFRunLoopObserverCreateWithHandler(nil, activity, true, 1) { _, _ in draining = false }
+    CFRunLoopAddObserver(CFRunLoopGetMain(), start, .defaultMode)
+    CFRunLoopAddObserver(CFRunLoopGetMain(), end, .defaultMode)
+    defer {
+      CFRunLoopObserverInvalidate(start)
+      CFRunLoopObserverInvalidate(end)
+      client.bundleBarrier = nil
+    }
+    func moveAtDelivery() {
+      if draining { location += 1 } else { client.bundleBarrier = moveAtDelivery }
+    }
+    client.bundleBarrier = moveAtDelivery
     spin { location != 0 }
     expect(location == 1 && !next.isEmpty && next != ticket, "missing delivery callback")
     expect(client.inserts.isEmpty && first.archiveSessionProperty("rolling_commit_finish") != next,

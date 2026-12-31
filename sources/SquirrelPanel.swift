@@ -7,6 +7,40 @@
 
 import AppKit
 
+enum PanelInteraction {
+  case select(Int)
+  case page(Bool)
+  case moveCaret(Bool)
+
+  var operation: String? {
+    switch self {
+    case .select: return "mouse_selection"
+    case .page: return "paging"
+    case .moveCaret: return nil
+    }
+  }
+
+  func perform(using api: RimeApi_stdbool, session: RimeSessionId) -> Bool {
+    switch self {
+    case .select(let index):
+      return api.select_candidate_on_current_page(session, index)
+    case .page(let previous):
+      return api.change_page(session, previous)
+    case .moveCaret(let forward):
+      let position = api.get_caret_pos(session)
+      guard let input = api.get_input(session) else { return false }
+      if forward {
+        guard position > 0 else { return false }
+        api.set_caret_pos(session, position - 1)
+      } else {
+        guard position < String(cString: input).utf8.count else { return false }
+        api.set_caret_pos(session, position + 1)
+      }
+      return true
+    }
+  }
+}
+
 final class SquirrelPanel: NSPanel {
   private let view: SquirrelView
   private let back: NSView

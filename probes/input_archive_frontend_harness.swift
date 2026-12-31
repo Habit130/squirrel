@@ -308,11 +308,68 @@ enum InputArchiveFrontendHarness {
     expect(client.inserts == ["ni", "ni"], "reentrant finalization duplicated or lost input")
     checkClientReplacement(first, delegate: delegate)
     checkRawDestination(first, delegate: delegate)
+    checkRefreshDuringLookup(first, second, other)
     first.activateServer(client)
     #if ROLLING_READER_PROBE
     delegate.installRimeNotificationHandler()
     checkRollingNotifications(first)
     #endif
+  }
+
+  static func checkRefreshDuringLookup(_ first: SquirrelInputController, _ second: SquirrelInputController,
+                                       _ other: RecordingTextClient) {
+    func refresh() {
+      NotificationCenter.default.post(name: .init("SquirrelSetASCIIModeNotification"), object: false)
+    }
+    func pending() -> String? { first.compositionFinalizationState(rimeAvailable: true).pendingInput }
+    client.reset()
+    first.activateServer(client)
+    type("ni")
+    client.bundleBarrier = refresh
+    expect(first.handle(keyEvent(keyCode: 4, characters: "h", flags: []), client: client) && pending() == "nih",
+           "a UI refresh interrupted the next key")
+    client.bundleBarrier = refresh
+    first.deactivateServer(client)
+    expect(client.inserts == ["nih"] && pending()?.isEmpty == true, "a UI refresh lost the spelling on deactivation")
+    first.activateServer(client)
+    client.reset()
+    other.reset()
+    type("ni")
+    client.bundleBarrier = { second.activateServer(other) }
+    first.commitComposition(client)
+    expect(client.inserts == ["ni"] && pending()?.isEmpty == true && other.inserts.isEmpty,
+           "changing focus swallowed an explicit raw commit")
+    first.activateServer(client)
+    client.reset()
+    type("ni")
+    client.bundleBarrier = {
+      first.commitComposition(client)
+      type("ni")
+    }
+    first.commitComposition(client)
+    expect(client.inserts == ["ni"] && pending() == "ni", "raw commit consumed an identical new spelling")
+    first.commitComposition(client)
+    expect(client.inserts == ["ni", "ni"], "identical spellings did not commit separately")
+    let original = client.bundle
+    for action in ["select", "page", "caret"] {
+      client.bundle = original
+      client.reset()
+      type("nihao")
+      // Explicit navigation makes the menu accessible in rolling mode.
+      sendKey(125, "\u{f701}")
+      let marks = client.marked.count
+      client.bundle = "org.rime.unrelated"
+      switch action {
+      case "select": _ = first.selectCandidate(0)
+      case "page": _ = first.page(up: false)
+      default: _ = first.moveCaret(forward: true)
+      }
+      expect(client.inserts.isEmpty && client.marked.count == marks, "stale panel wrote to a rebound proxy on " + action)
+      expect(pending()?.isEmpty == true, "old spelling survived a panel action on a rebound proxy")
+      first.commitComposition(client)
+    }
+    client.bundle = original
+    client.reset()
   }
 
   static func checkRawDestination(_ first: SquirrelInputController, delegate: SquirrelApplicationDelegate) {

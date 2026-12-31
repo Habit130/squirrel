@@ -24,11 +24,15 @@ final class SquirrelInputController: IMKInputController {
   // A shortcut cancels a read without producing a new composition.
   // Invalidate a pending display only on a refresh or a change of target.
   private var presentationRevision: UInt = 0
+  private var compositionRevision: UInt = 0
+  private var checkingClient = false
   private var paletteRevision: UInt = 0
   private var insertion: CompositionInsertion?
   private var parkedObservation: ObservationOwner?
-  private var presentation: CompositionPresentation {
-    CompositionPresentation(revision: presentationRevision, session: session,
+  private var presentation: CompositionPresentation { snapshot(presentationRevision) }
+  private var composition: CompositionPresentation { snapshot(compositionRevision) }
+  private func snapshot(_ revision: UInt) -> CompositionPresentation {
+    CompositionPresentation(revision: revision, session: session,
                             client: client.map(ObjectIdentifier.init), application: currentApp)
   }
   private var rollingCommit = RollingCommit()
@@ -96,54 +100,25 @@ final class SquirrelInputController: IMKInputController {
     return handled
   }
 
-  func selectCandidate(_ index: Int) -> Bool {
-    guard NSApp.squirrelAppDelegate.acceptsInput else { return false }
-    let outer = beginAction("mouse_selection")
-    defer { finishAction(outer) }
-    cancelRollingCommit()
-    InputArchiveEngine.shared.notePendingOperation("mouse_selection")
-    publishArchiveMetadata()
-    let success = rimeAPI.select_candidate_on_current_page(session, index)
-    if success {
-      rimeUpdate()
-    }
-    return success
-  }
+  func selectCandidate(_ index: Int) -> Bool { performPanelAction(.select(index)) }
 
   // swiftlint:disable:next identifier_name
-  func page(up: Bool) -> Bool {
-    guard NSApp.squirrelAppDelegate.acceptsInput else { return false }
-    let outer = beginAction("paging")
-    defer { finishAction(outer) }
-    cancelRollingCommit()
-    InputArchiveEngine.shared.notePendingOperation("paging")
-    publishArchiveMetadata()
-    var handled = false
-    handled = rimeAPI.change_page(session, up)
-    if handled {
-      rimeUpdate()
-    }
-    return handled
-  }
+  func page(up: Bool) -> Bool { performPanelAction(.page(up)) }
 
-  func moveCaret(forward: Bool) -> Bool {
-    guard NSApp.squirrelAppDelegate.acceptsInput else { return false }
+  func moveCaret(forward: Bool) -> Bool { performPanelAction(.moveCaret(forward)) }
+
+  private func performPanelAction(_ action: PanelInteraction) -> Bool {
+    let display = presentation
+    let palette = paletteRevision
+    guard let panel = NSApp.squirrelAppDelegate.panel, panel.inputController === self,
+          Self.activeController === self, validatesClient(), presentation == display,
+          palette == paletteRevision, panel.inputController === self, !panel.ignoresMouseEvents else { return false }
+    let outer = action.operation.map { beginAction($0) }
+    defer { if let outer { finishAction(outer) } }
     cancelRollingCommit()
+    if let operation = action.operation { InputArchiveEngine.shared.notePendingOperation(operation) }
     publishArchiveMetadata()
-    let currentCaretPos = rimeAPI.get_caret_pos(session)
-    guard let input = rimeAPI.get_input(session) else { return false }
-    if forward {
-      if currentCaretPos <= 0 {
-        return false
-      }
-      rimeAPI.set_caret_pos(session, currentCaretPos - 1)
-    } else {
-      let inputStr = String(cString: input)
-      if currentCaretPos >= inputStr.utf8.count {
-        return false
-      }
-      rimeAPI.set_caret_pos(session, currentCaretPos + 1)
-    }
+    guard action.perform(using: rimeAPI, session: session) else { return false }
     rimeUpdate()
     return true
   }
@@ -155,7 +130,7 @@ final class SquirrelInputController: IMKInputController {
   override func activateServer(_ sender: Any!) {
     guard NSApp.squirrelAppDelegate.acceptsInput, beginRollingEvent(for: sender), applyClientAppOptions() else { return }
     if let keyboardLayout = SquirrelKeycode.keyboardLayout(NSApp.squirrelAppDelegate.config?.getString("keyboard_layout")) {
-      let target = presentation
+      let target = composition
       client?.overrideKeyboard(withKeyboardNamed: keyboardLayout)
       guard stillActive(target) else { return }
     }
@@ -333,7 +308,7 @@ final class SquirrelInputController: IMKInputController {
     case .commentWarning:
       specialCommentIndices[.commentWarning] = try parsed.indices()
     case .refreshUI:
-      rimeUpdate(clearReservedComments: false)
+      if validatesClient() { rimeUpdate(refresh: true, clearReservedComments: false) }
     }
   }
 
@@ -725,9 +700,9 @@ private extension SquirrelInputController {
       // The same proxy may now address another app. A previous key's
       // check cannot authorize this delivery. Looking up the app can
       // itself close this spelling, start another or tear down Rime.
-      let target = presentation
+      let target = composition
       let bundle = client.bundleIdentifier()
-      guard target == presentation, NSApp.squirrelAppDelegate.rimeAvailable,
+      guard target == composition, NSApp.squirrelAppDelegate.rimeAvailable,
             rimeAPI.find_session(session), let input = rimeAPI.get_input(session),
             String(cString: input) == text else { return }
       if resolvedApp(bundle).appChanged {
@@ -737,6 +712,7 @@ private extension SquirrelInputController {
     }
     // The pending spelling has been copied. Consume it before insertText
     // can recursively finalize it or start the client's next composition.
+    compositionRevision &+= 1
     rimeAPI.clear_composition(session)
     hidePalettes()
     insert(text, schema: schema, raw: true)
@@ -745,6 +721,7 @@ private extension SquirrelInputController {
   func discardUnavailable(schema: String) {
     cancelRollingCommit()
     clearChord()
+    compositionRevision &+= 1
     rimeAPI.clear_composition(session)
     retirePresentation()
     noteUnavailable(schema: schema)
@@ -826,9 +803,13 @@ private extension SquirrelInputController {
     }
   }
 
-  func onChordTimer(_: Timer) {
+  func onChordTimer(_ timer: Timer) {
+    guard timer === chordTimer else { return }
+    let eligible = chordKeyCount > 0 && validatesClient()
+    // A new chord can start while IMK resolves the old destination.
+    guard timer === chordTimer else { return }
     var processedKeys = false
-    if NSApp.squirrelAppDelegate.acceptsInput && chordKeyCount > 0 && session != 0 {
+    if eligible {
       // Chord typing releases are synthesized after the configured timeout.
       for i in 0..<chordKeyCount {
         publishArchiveMetadata()
@@ -866,12 +847,8 @@ private extension SquirrelInputController {
 
   func clearChord() {
     chordKeyCount = 0
-    if let timer = chordTimer {
-      if timer.isValid {
-        timer.invalidate()
-      }
-      chordTimer = nil
-    }
+    chordTimer?.invalidate()
+    chordTimer = nil
   }
 
   func createSession() {
@@ -892,24 +869,43 @@ private extension SquirrelInputController {
 
   func stillActive(_ target: CompositionPresentation) -> Bool {
     NSApp.squirrelAppDelegate.acceptsInput && Self.activeController === self && ownsObservation &&
-      target == presentation && (session == 0 || rimeAPI.find_session(session))
+      target == composition && (session == 0 || rimeAPI.find_session(session))
   }
 
   func resolvedApp(_ bundle: String?) -> ResolvedAppIdentity {
     AppRetarget.resolveApp(bundleIdentifier: bundle, currentApp: currentApp, nextUnknownIndex: Self.unknownAppCnt)
   }
 
+  // Events not accompanied by an IMK sender must never retarget the
+  // existing spelling. The lookup itself can cause another event.
+  func validatesClient() -> Bool {
+    guard NSApp.squirrelAppDelegate.acceptsInput, !checkingClient, let client,
+          session != 0, rimeAPI.find_session(session) else { return false }
+    let target = composition
+    checkingClient = true
+    let bundle = client.bundleIdentifier()
+    checkingClient = false
+    guard NSApp.squirrelAppDelegate.acceptsInput, target == composition, rimeAPI.find_session(session) else { return false }
+    guard !resolvedApp(bundle).appChanged else {
+      if let input = rimeAPI.get_input(session), input.pointee != 0 {
+        discardUnavailable(schema: currentOperationSchema())
+      }
+      return false
+    }
+    return true
+  }
+
   func applyClientAppOptions() -> Bool {
     // Query only once on the event path, including session recreation.
     // The remote client may have transferred focus or shut down Rime.
-    var target = presentation
+    var target = composition
     // Without a client there was no retarget. Let the engine consume
     // the key and report an unavailable insertion in its original segment.
     guard let client else { return stillActive(target) }
     let incomingBundle = client.bundleIdentifier()
     let identity = resolvedApp(incomingBundle)
     // The first key can itself finish activation, including after reuse.
-    // The client, session and presentation revision must still match.
+    // The client, session and composition revision must still match.
     if !identity.appChanged { target.application = identity.name }
     guard stillActive(target) else { return false }
     if !identity.appChanged, appliedAppOptions != nil, session != 0 {
@@ -1055,7 +1051,7 @@ private extension SquirrelInputController {
   }
 
   // Preserve reserved comment marks when librime requests a UI-only refresh.
-  func rimeUpdate(clearReservedComments: Bool = true, deleting: Bool = false) {
+  func rimeUpdate(refresh: Bool = false, clearReservedComments: Bool = true, deleting: Bool = false) {
     separateInsertion()
     presentationRevision &+= 1
     let update = presentation
@@ -1064,6 +1060,9 @@ private extension SquirrelInputController {
       specialCommentIndices = [:]
     }
     let committed = takeCommittedText()
+    // A UI-only redraw can supersede a menu without replacing its
+    // spelling. Equal strings after a real edit are still distinct.
+    if !refresh || committed != nil { compositionRevision &+= 1 }
     let status = refreshStatus()
     if let committed {
       // Clear this menu and its click targets before the client can
@@ -1173,8 +1172,9 @@ private extension SquirrelInputController {
     guard let enableASCII = notification.object as? Bool else { return }
     guard NSApp.squirrelAppDelegate.acceptsInput, session != 0 && rimeAPI.find_session(session) else { return }
 
+    if let input = rimeAPI.get_input(session), input.pointee != 0, !validatesClient() { return }
     rimeAPI.set_option(session, "ascii_mode", enableASCII)
-    rimeUpdate()
+    rimeUpdate(refresh: true)
   }
 
   private func reportASCIIMode(_: Notification) {
