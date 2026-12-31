@@ -74,6 +74,7 @@ llm_rerank:
 
 ## 构建与贡献
 
+- 仓库分工、分支、版本与本机更新：[docs/development.md](docs/development.md)
 - 构建环境、依赖与发布流程：[INSTALL.md](INSTALL.md)
 - 仓库工作约定（分支、提交规范、评审流程）：[AGENTS.md](AGENTS.md)
 - 问题与需求：本仓库 [Issues](https://github.com/Habit130/squirrel/issues)；插件代码请提交到 [librime-llm-rerank](https://github.com/Habit130/librime-llm-rerank)
