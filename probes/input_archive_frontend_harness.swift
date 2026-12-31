@@ -341,6 +341,31 @@ enum InputArchiveFrontendHarness {
       }
       client.bundle = bundle
     }
+    // IMK can pump the main run loop while resolving a client. Exercise
+    // both directions of overlap with the test schema's release timer.
+    for reverse in [false, true] {
+      first.activateServer(client)
+      client.reset()
+      sendKey(0, "a")
+      let repeatKey = keyEvent(keyCode: 0, characters: "a", flags: [])
+      var consumed = false
+      if reverse {
+        client.bundleBarrier = { consumed = first.handle(repeatKey, client: client) }
+      } else {
+        client.bundleBarrier = { RunLoop.main.run(until: Date().addingTimeInterval(0.25)) }
+        consumed = first.handle(key, client: client)
+      }
+      let spelling = reverse ? "n" : "i"
+      let end = Date().addingTimeInterval(3)
+      func pending() -> String? { first.compositionFinalizationState(rimeAvailable: true).pendingInput }
+      while pending()?.isEmpty == true && Date() < end {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+      }
+      client.bundleBarrier = nil
+      expect(consumed && pending() == spelling, "interrupted chord did not finish independently")
+      first.commitComposition(client)
+      expect(client.inserts == [spelling], "interrupted chord delivered twice or lost")
+    }
     client.reset()
   }
 

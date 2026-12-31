@@ -94,5 +94,24 @@ extension InputArchiveFrontendHarness {
            "rebound client inherited the suffix")
     client.insertBarrier = nil
     client.bundle = bundle
+
+    client.reset()
+    type("n")
+    marks = -1
+    client.bundleBarrier = {
+      client.insertBarrier = { marks = client.marked.count }
+      for key in "ihaonihaonihao" {
+        type(String(key))
+        if marks >= 0 { break }
+      }
+    }
+    NotificationCenter.default.post(name: .init("SquirrelSetASCIIModeNotification"), object: false)
+    let suffix = first.compositionFinalizationState(rimeAvailable: true).pendingInput ?? ""
+    expect(marks >= 0 && client.marked.count > marks && !suffix.isEmpty && client.inserts == ["你好"],
+           "an outer application lookup suppressed the new marked spelling")
+    client.bundleBarrier = nil
+    client.insertBarrier = nil
+    first.commitComposition(client)
+    expect(client.inserts == ["你好", suffix], "nested prefix lost or duplicated the remainder")
   }
 }

@@ -24,7 +24,7 @@ final class SquirrelInputController: IMKInputController {
   // Invalidate a pending display only on a refresh or a change of target.
   private var presentationRevision: UInt = 0
   private var compositionRevision: UInt = 0
-  private var checkingClient = false
+  private var checkingClient: CompositionPresentation?
   private var paletteRevision: UInt = 0
   private var activationRevision: UInt = 0
   private var insertion: CompositionInsertion?
@@ -535,7 +535,7 @@ extension SquirrelInputController {
     let destination = rollingDestination(for: ticket)
     guard rollingCommit.validate(ticket, for: sessionId, at: destination), let destination, let client else { return }
     let display = presentation
-    let bundle = client.bundleIdentifier()
+    let bundle = chord.checkingDestination { client.bundleIdentifier() }
     guard rollingCommit.awaits(ticket, for: sessionId) else { return }
     if display == presentation && resolvedApp(bundle).appChanged {
       discardUnavailable(schema: currentOperationSchema())
@@ -830,7 +830,7 @@ private extension SquirrelInputController {
   }
 
   func onChordTimer(_ timer: Timer) {
-    guard timer === chord.timer else { return }
+    let target = composition
     let eligible = validatesClient()
     // A new chord can start while IMK resolves the old destination.
     guard timer === chord.timer else { return }
@@ -838,6 +838,10 @@ private extension SquirrelInputController {
       if releaseChord() { rimeUpdate() }
     } else if client == nil && hasPendingInput {
       discardUnavailable(schema: currentOperationSchema())
+    } else if target != composition && hasPendingInput {
+      // A repeated key advances the revision without replacing the
+      // chord or its one-shot timer. Recheck this same pending release.
+      chord.retry(timer)
     }
   }
 
@@ -870,12 +874,15 @@ private extension SquirrelInputController {
   // Events not accompanied by an IMK sender must never retarget the
   // existing spelling. The lookup itself can cause another event.
   func validatesClient() -> Bool {
-    guard NSApp.squirrelAppDelegate.acceptsInput, !checkingClient, let client,
-          session != 0, rimeAPI.find_session(session) else { return false }
     let target = composition
-    checkingClient = true
+    guard NSApp.squirrelAppDelegate.acceptsInput, checkingClient != target, let client,
+          session != 0, rimeAPI.find_session(session) else { return false }
+    // Suppress recursive refreshes of the same spelling only. A nested
+    // key can already own a new suffix that needs its own validation.
+    let previous = checkingClient
+    checkingClient = target
     let bundle = chord.checkingDestination { client.bundleIdentifier() }
-    checkingClient = false
+    checkingClient = previous
     guard NSApp.squirrelAppDelegate.acceptsInput, target == composition, rimeAPI.find_session(session) else { return false }
     guard !resolvedApp(bundle).appChanged else {
       if hasPendingInput { discardUnavailable(schema: currentOperationSchema()) }
@@ -891,7 +898,7 @@ private extension SquirrelInputController {
     // Without a client there was no retarget. Let the engine consume
     // the key and report an unavailable insertion in its original segment.
     guard let client else { return stillActive(target) }
-    let incomingBundle = client.bundleIdentifier()
+    let incomingBundle = chord.checkingDestination { client.bundleIdentifier() }
     let identity = resolvedApp(incomingBundle)
     // The first key can itself finish activation, including after reuse.
     // The client, session and composition revision must still match.

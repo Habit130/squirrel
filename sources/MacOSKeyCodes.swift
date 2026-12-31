@@ -14,7 +14,8 @@ final class ChordReleases {
   typealias Key = (code: UInt32, modifiers: UInt32)
   private var keys: [Key] = []
   private var checking = false
-  private var deferred: (() -> Void)?
+  private var deferred: Timer?
+  private var fire: ((Timer) -> Void)?
   private(set) var timer: Timer?
   var pending: Bool { !keys.isEmpty }
 
@@ -28,7 +29,7 @@ final class ChordReleases {
     checking = false
     if let deferred {
       self.deferred = nil
-      DispatchQueue.main.async(execute: deferred)
+      retry(deferred)
     }
     return bundle
   }
@@ -37,13 +38,19 @@ final class ChordReleases {
     guard !keys.contains(where: { $0.code == code }) else { return }
     keys.append((code, modifiers | kReleaseMask.rawValue))
     timer?.invalidate()
+    self.fire = fire
     timer = Timer.scheduledTimer(withTimeInterval: duration > 0 ? duration : 0.1, repeats: false) { [weak self] timer in
-      if self?.checking == true {
-        self?.deferred = { fire(timer) }
-      } else {
-        fire(timer)
-      }
+      self?.expire(timer)
     }
+  }
+
+  func retry(_ timer: Timer) {
+    DispatchQueue.main.async { [weak self] in self?.expire(timer) }
+  }
+
+  private func expire(_ timer: Timer) {
+    guard timer === self.timer else { return }
+    if checking { deferred = timer } else { fire?(timer) }
   }
 
   @discardableResult
@@ -51,6 +58,7 @@ final class ChordReleases {
     timer?.invalidate()
     timer = nil
     deferred = nil
+    fire = nil
     let releases = keys
     keys.removeAll()
     return releases
