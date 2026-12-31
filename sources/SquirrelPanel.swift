@@ -148,10 +148,9 @@ final class SquirrelPanel: NSPanel {
     switch event.type {
     case .leftMouseDown:
       inputController?.cancelRollingCommit()
+      // A press may be cancelled. Keep the engine's highlight for
+      // mouse exit and the next keyboard selection.
       pressed = view.click(at: mousePosition())
-      if let index = pressed?.candidate, candidates.indices.contains(index) {
-        self.index = index
-      }
     case .leftMouseUp:
       let down = pressed
       pressed = nil

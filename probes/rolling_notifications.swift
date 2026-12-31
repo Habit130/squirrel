@@ -64,10 +64,10 @@ extension InputArchiveFrontendHarness {
       CFRunLoopObserverInvalidate(end)
       client.bundleBarrier = nil
     }
-    func moveAtDelivery() {
-      if draining { location += 1 } else { client.bundleBarrier = moveAtDelivery }
+    func moveBeforeRangeCheck() {
+      if draining { location += 1 } else { client.bundleBarrier = moveBeforeRangeCheck }
     }
-    client.bundleBarrier = moveAtDelivery
+    client.bundleBarrier = moveBeforeRangeCheck
     spin { location != 0 }
     expect(location == 1 && !next.isEmpty && next != ticket, "missing delivery callback")
     expect(client.inserts.isEmpty && first.archiveSessionProperty("rolling_commit_finish") != next,
@@ -82,13 +82,17 @@ extension InputArchiveFrontendHarness {
     type("nihao")
     let rebound = first.archiveSessionProperty("rolling_commit_offer")
     let original = client.markProvider
+    var recheckedApplication = false
     client.markProvider = {
-      if draining { client.bundle = "org.rime.changed" }
+      if draining {
+        client.bundle = "org.rime.changed"
+        client.bundleBarrier = { recheckedApplication = true }
+      }
       return original?() ?? NSRange(location: NSNotFound, length: 0)
     }
     spin { client.bundle != bundle }
     client.markProvider = original
-    expect(client.bundle != bundle && client.inserts.isEmpty &&
+    expect(recheckedApplication && client.bundle != bundle && client.inserts.isEmpty &&
            first.archiveSessionProperty("rolling_commit_finish") != rebound,
            "the same marked range in a different application received the last word")
     expect(first.compositionFinalizationState(rimeAvailable: true).pendingInput?.isEmpty == true,
