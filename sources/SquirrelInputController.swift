@@ -44,11 +44,11 @@ final class SquirrelInputController: IMKInputController {
   private var inlinePreedit = false
   private var inlineCandidate = false
   private let chord = ChordReleases()
+  private let dispatch = KeyDispatch()
   private var currentApp: String = ""
   private var appliedAppOptions: [String: Bool]?
   private var appOptionDefaults: [String: Bool] = [:]
 
-  // swiftlint:disable:next cyclomatic_complexity
   override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
     guard let event, NSApp.squirrelAppDelegate.acceptsInput else { return false }
     let prior = beginAction("key_handler", event: event)
@@ -57,22 +57,31 @@ final class SquirrelInputController: IMKInputController {
     // focus from a controller already serving a different window.
     if Self.activeController !== self, let rawDestination,
        sender == nil || (sender as? IMKTextInput) === rawDestination { return false }
+    let resuming = Self.activeController !== self
     guard beginRollingEvent(for: sender) else { return false }
-    let modifiers = event.modifierFlags
-
-    // Return true to consume the key event; return false to pass it to the client app.
-    var handled = false
-
     if session == 0 || !rimeAPI.find_session(session) {
       createSession()
-      if session == 0 {
-        return false
-      }
+      guard session != 0 else { return false }
     }
-
     let generation = rollingCommit.generation
-    guard applyClientAppOptions() else { return false }
+    return dispatch.handle(composition, check: applyClientAppOptions, active: {
+      let target = composition
+      return stillActive(target) ? target : nil
+    }) { [self] in
+      process(event, generation: generation, resuming: resuming)
+    }
+  }
 
+  private func process(_ event: NSEvent, generation: UInt, resuming: Bool) -> Bool {
+    let display = presentation
+    defer { if resuming && presentation == display { restoreSpelling() } }
+    let operation = SquirrelKeycode.archiveOperation(for: event)
+    if Self.action?.operation != operation {
+      Self.action?.operation = operation
+      InputArchiveEngine.shared.notePendingOperation(operation)
+    }
+    var handled = false
+    let modifiers = event.modifierFlags
     switch event.type {
     case .flagsChanged:
       if lastModifiers == modifiers {
@@ -129,7 +138,7 @@ final class SquirrelInputController: IMKInputController {
   }
 
   override func activateServer(_ sender: Any!) {
-    let resuming = Self.activeController !== self && client != nil && (sender as? IMKTextInput) === client
+    let resuming = Self.activeController !== self
     guard NSApp.squirrelAppDelegate.acceptsInput, beginRollingEvent(for: sender), applyClientAppOptions() else { return }
     activationRevision &+= 1
     if let keyboardLayout = SquirrelKeycode.keyboardLayout(NSApp.squirrelAppDelegate.config?.getString("keyboard_layout")) {
@@ -141,11 +150,16 @@ final class SquirrelInputController: IMKInputController {
       let state = rimeAPI.get_option(session, "ascii_mode")
       let label = rimeAPI.get_state_label_abbreviated(session, "ascii_mode", state, true).asString
       NSApp.squirrelAppDelegate.updateStatusIcon(asciiMode: state, schemaLabel: label)
-      // The previous panel was shared and has been retired. Restore the
-      // editable spelling without issuing a request or replaying its page.
-      if resuming && !inlinePreedit && hasPendingInput && Self.activeController === self {
-        rimeUpdate(refresh: true, restoring: true)
-      }
+      if resuming { restoreSpelling() }
+    }
+  }
+
+  // Returning with a shortcut can be the only opportunity to restore
+  // an unpublished suffix. Redraw without replaying its page or request.
+  private func restoreSpelling() {
+    let display = presentation
+    if Self.activeController === self && hasPendingInput && validatesClient() && display == presentation {
+      rimeUpdate(refresh: true, restoring: true)
     }
   }
 
@@ -277,25 +291,14 @@ final class SquirrelInputController: IMKInputController {
   }
 
   override func menu() -> NSMenu! {
-    let deploy = NSMenuItem(title: NSLocalizedString("Deploy", comment: "Menu item"), action: #selector(deploy), keyEquivalent: "`")
-    deploy.target = self
-    deploy.keyEquivalentModifierMask = [.control, .option]
-    let sync = NSMenuItem(title: NSLocalizedString("Sync user data", comment: "Menu item"), action: #selector(syncUserData), keyEquivalent: "")
-    sync.target = self
-    let logDir = NSMenuItem(title: NSLocalizedString("Logs...", comment: "Menu item"), action: #selector(openLogFolder), keyEquivalent: "")
-    logDir.target = self
-    let setting = NSMenuItem(title: NSLocalizedString("Settings...", comment: "Menu item"), action: #selector(openRimeFolder), keyEquivalent: "")
-    setting.target = self
-    let wiki = NSMenuItem(title: NSLocalizedString("Rime Wiki...", comment: "Menu item"), action: #selector(openWiki), keyEquivalent: "")
-    wiki.target = self
-
     let menu = NSMenu()
-    menu.addItem(deploy)
-    menu.addItem(sync)
-    menu.addItem(logDir)
-    menu.addItem(setting)
-    menu.addItem(wiki)
-
+    let deploy = menu.addItem(withTitle: NSLocalizedString("Deploy", comment: "Menu item"), action: #selector(deploy), keyEquivalent: "`")
+    deploy.keyEquivalentModifierMask = [.control, .option]
+    menu.addItem(withTitle: NSLocalizedString("Sync user data", comment: "Menu item"), action: #selector(syncUserData), keyEquivalent: "")
+    menu.addItem(withTitle: NSLocalizedString("Logs...", comment: "Menu item"), action: #selector(openLogFolder), keyEquivalent: "")
+    menu.addItem(withTitle: NSLocalizedString("Settings...", comment: "Menu item"), action: #selector(openRimeFolder), keyEquivalent: "")
+    menu.addItem(withTitle: NSLocalizedString("Rime Wiki...", comment: "Menu item"), action: #selector(openWiki), keyEquivalent: "")
+    for item in menu.items { item.target = self }
     return menu
   }
 
@@ -439,6 +442,7 @@ extension SquirrelInputController {
         }
       }
       parkedObservation = nil
+      Self.activeController?.dispatch.cancel()
       Self.activeController?.presentationRevision &+= 1
       Self.activeController?.cancelRollingCommit()
       Self.activeController = self
@@ -708,6 +712,7 @@ private extension SquirrelInputController {
     if chord.pending { releaseChord() }
     var delivery = rimeAPI.takeCommittedText(session) ?? ""
     if let input = rimeAPI.get_input(session) { delivery += String(cString: input) }
+    dispatch.cancel()
     // The pending spelling has been copied. Consume it before insertText
     // can recursively finalize it or start the client's next composition.
     compositionRevision &+= 1
@@ -819,6 +824,7 @@ private extension SquirrelInputController {
 
   @discardableResult
   func releaseChord() -> Bool {
+    guard !rimeAPI.switcherActive(session) else { return false }
     var processed = false
     for key in chord.take() {
       if ownsObservation { publishArchiveMetadata() }
@@ -971,6 +977,7 @@ private extension SquirrelInputController {
   }
 
   func destroySession() {
+    dispatch.cancel()
     cancelRollingCommit()
     if session != 0 {
       if (NSApp?.delegate as? SquirrelApplicationDelegate)?.rimeAvailable == true {
@@ -1165,6 +1172,7 @@ private extension SquirrelInputController {
     guard NSApp.squirrelAppDelegate.acceptsInput, session != 0 && rimeAPI.find_session(session) else { return }
 
     if hasPendingInput && !validatesClient() { return }
+    guard rimeAPI.dismissSwitcher(session) else { return }
     if chord.pending { releaseChord() }
     rimeAPI.set_option(session, "ascii_mode", enableASCII)
     rimeUpdate(refresh: true)

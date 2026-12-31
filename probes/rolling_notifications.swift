@@ -12,7 +12,8 @@ enum SquirrelInstaller {
 }
 
 extension InputArchiveFrontendHarness {
-  static func checkRollingNotifications(_ first: SquirrelInputController) {
+  static func checkRollingNotifications(_ first: SquirrelInputController, _ second: SquirrelInputController,
+                                        _ other: RecordingTextClient) {
     // Only the simulated text client is present in this process.
     let previousSignal = InputArchiveSignals.secureEventInputEnabled
     var secure = true
@@ -133,5 +134,37 @@ extension InputArchiveFrontendHarness {
     client.insertBarrier = nil
     first.commitComposition(client)
     expect(client.inserts == ["你好", suffix], "nested prefix lost or duplicated the remainder")
+
+    // The prefix already replaced the old marked text. The other
+    // controller takes focus before the new mark can be published.
+    for shortcut in [false, true] {
+      client.reset()
+      marks = -1
+      client.insertBarrier = {
+        marks = client.marked.count
+        second.activateServer(other)
+      }
+      for key in "nihaonihaonihao" {
+        type(String(key))
+        if marks >= 0 { break }
+      }
+      client.insertBarrier = nil
+      let pending = first.compositionFinalizationState(rimeAvailable: true).pendingInput ?? ""
+      expect(marks == client.marked.count && !pending.isEmpty && client.inserts == ["你好"],
+             "missing interrupted suffix")
+      let request = first.archiveSessionProperty("rolling_commit_request")
+      if shortcut {
+        let command = keyEvent(keyCode: 8, characters: "c", flags: .command)
+        expect(!first.handle(command, client: client), "shortcut swallowed on return")
+      } else {
+        first.activateServer(client)
+      }
+      expect(client.marked.count > marks && client.marked.last?.isEmpty == false,
+             "return left the suffix invisible")
+      expect(first.archiveSessionProperty("rolling_commit_request") == request,
+             "restoring the suffix started a new read")
+      first.commitComposition(client)
+      expect(client.inserts == ["你好", pending], "return lost or duplicated the suffix")
+    }
   }
 }

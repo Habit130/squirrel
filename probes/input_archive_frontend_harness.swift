@@ -312,13 +312,43 @@ enum InputArchiveFrontendHarness {
     checkUntrackedFlag(first)
     checkWindowReturn(first, second, other)
     checkMenuPublication(first)
+    checkNestedKeys(first)
     checkSwitcher(first, other, delegate)
     checkChordTransfer(first, other)
     first.activateServer(client)
     #if ROLLING_READER_PROBE
     delegate.installRimeNotificationHandler()
-    checkRollingNotifications(first)
+    checkRollingNotifications(first, second, other)
     #endif
+  }
+
+  static func checkNestedKeys(_ first: SquirrelInputController) {
+    first.activateServer(client)
+    client.reset()
+    type("ni")
+    let letter = keyEvent(keyCode: 4, characters: "h", flags: [])
+    client.bundleBarrier = {
+      let next = keyEvent(keyCode: 0, characters: "a", flags: [])
+      expect(first.handle(next, client: client), "nested key passed through")
+    }
+    expect(first.handle(letter, client: client), "earlier key passed through")
+    expect(first.compositionFinalizationState(rimeAvailable: true).pendingInput == "niha",
+           "same-window keys were reordered")
+    first.commitComposition(client)
+    expect(client.inserts == ["niha"], "ordered keys lost or repeated")
+
+    client.reset()
+    type("ni")
+    client.bundleBarrier = {
+      first.commitComposition(client)
+      type("ni")
+    }
+    expect(!first.handle(letter, client: client), "old key entered a replacement spelling")
+    expect(first.compositionFinalizationState(rimeAvailable: true).pendingInput == "ni",
+           "identical replacement spelling was edited")
+    first.commitComposition(client)
+    expect(client.inserts == ["ni", "ni"], "incorrect recursive delivery")
+    client.reset()
   }
 
   static func checkSwitcher(_ first: SquirrelInputController, _ other: RecordingTextClient,
@@ -435,13 +465,18 @@ enum InputArchiveFrontendHarness {
     expect(first.archiveSelectSchema("other_schema"), "missing test chord schema")
     defer { expect(first.archiveSelectSchema("luna_pinyin"), "could not restore pinyin") }
     let key = keyEvent(keyCode: 11, characters: "b", flags: [])
-    for action in ["replace", "deactivate", "missing", "rebound"] {
+    for action in ["replace", "deactivate", "missing", "rebound", "toggle", "toggleDeactivate"] {
       client.reset()
       other.reset()
       first.activateServer(client)
       sendKey(0, "a")
       let bundle = client.bundle
-      if action == "deactivate" { first.deactivateServer(client) }
+      if action.hasPrefix("toggle") {
+        sendKey(118, "\u{f707}")
+        expect(first.currentOperationSchema() == ".default", "missing switcher over chord")
+        NotificationCenter.default.post(name: .init("SquirrelSetASCIIModeNotification"), object: false)
+      }
+      if action == "deactivate" || action == "toggleDeactivate" { first.deactivateServer(client) }
       if action == "missing" { first.archiveSetClientForFixture(nil) }
       if action == "rebound" { client.bundle = "org.rime.changed" }
       let next = action == "rebound" ? client : other
