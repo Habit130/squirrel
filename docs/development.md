@@ -46,7 +46,7 @@ scripts/live.py rollback                                  # 回到上一个版�
 - 插件默认也保持不变。要一起更新时，加上 `--plugin <dylib> --plugin-commit <提交>`。
 - 用户词库、配置和选词记录不会被改动。每次安装前自动备份，登记信息和备份在
   `~/Library/Application Support/Squirrel/Releases/`。
-- 已安装的文件与登记不一致时，工具会拒绝安装。先弄清是谁改的，再用 `record` 重新登记。
+- 已安装的文件与登记不一致时，工具会拒绝安装。先弄清是谁改的，再用 `record` 以新的版本号重新登记。
 - 修改工具后运行 `/usr/bin/python3 -B scripts/live_test.py`。它还没有接入 CI。
 
 安装到本机需要 habit 同意，合并不等于安装。

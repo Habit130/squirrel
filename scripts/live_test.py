@@ -18,6 +18,9 @@ class LiveTest(unittest.TestCase):
         self.root = pathlib.Path(directory.name)
         self.app = self.make("installed/Squirrel.app", "old")
         self.restarts = []
+        resolve = mock.patch.object(live, "full_commit", lambda commit: commit[0] * 40)
+        resolve.start()
+        self.addCleanup(resolve.stop)
         self.live = live.Live(self.app, self.root / "state", lambda: self.restarts.append(self.text()))
 
     def make(self, name, text):
@@ -91,8 +94,7 @@ class LiveTest(unittest.TestCase):
 
     def test_check_installs_nothing(self):
         build = self.make("build/Squirrel.app", "new")
-        with mock.patch.object(live, "full_commit", return_value="b" * 40), \
-                mock.patch.object(live, "fetch", return_value=build), \
+        with mock.patch.object(live, "fetch", return_value=build), \
                 mock.patch.object(live, "kept_data_differences", return_value=[]), \
                 mock.patch.object(live, "assemble", return_value=build):
             self.assertEqual(0, self.command("install", "bbb", "--label", "b", "--check")[0])
@@ -120,10 +122,19 @@ class LiveTest(unittest.TestCase):
         self.assertEqual((b"package", 2), (archive.read_bytes(), len(calls)))
 
     def test_label_names_one_build(self):
-        self.command("record", "--label", "a", "--commit", "aaaaaaa")
-        self.command("record", "--label", "a", "--commit", "aaaaaaa")
+        record = ("record", "--label", "a", "--commit")
+        self.command(*record, "aaaaaaa")
+        # A short and a full hash are the same commit, and a missing plugin commit can be added.
+        self.command(*record, "a" * 40, "--plugin-commit", "c" * 40)
         with self.assertRaisesRegex(live.Refused, "another build"):
-            self.command("record", "--label", "a", "--commit", "bbbbbbb")
+            self.command(*record, "bbbbbbb")
+        with self.assertRaisesRegex(live.Refused, "another build"):
+            self.command("install", "bbbbbbb", "--label", "a")
+        with self.assertRaisesRegex(live.Refused, "full commit hash"):
+            self.command(*record, "aaaaaaa", "--plugin-commit", "ccccccc")
+        (self.app / "Contents/MacOS/Squirrel").write_text("edited by hand")
+        with self.assertRaisesRegex(live.Refused, "another build"):
+            self.command(*record, "aaaaaaa")
         self.assertEqual(2, len(self.live.history()))
 
     def test_differences_in_kept_data_are_listed(self):

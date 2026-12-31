@@ -217,10 +217,15 @@ class Live:
             return None, False
         return history[-1], history[-1]["tree"] == tree_hash(self.contents)
 
-    def refuse_reused_label(self, build):
-        """One label names one combination, so records before and after it stay comparable."""
+    def refuse_reused_label(self, build, tree=None):
+        """One label names one build, so records before and after it stay comparable.
+
+        `record` knows the installed files and passes their hash, which also lets it add a plugin
+        commit that was missing. `install` has no files yet and compares the plugin commit.
+        """
         for entry in self.history():
-            same = all(entry[key] == build.get(key) for key in ("commit", "plugin_commit"))
+            same = entry["commit"] == build["commit"] and (
+                entry["tree"] == tree if tree else entry["plugin_commit"] == build["plugin_commit"])
             if entry["label"] == build["label"] and not same:
                 raise Refused(f"label {build['label']} already names another build")
 
@@ -315,6 +320,8 @@ def main(argv=None, live=None):
         command.add_argument("--plugin-commit")
     options = parser.parse_args(argv)
     live = live or Live()
+    if getattr(options, "plugin_commit", None) and not re.fullmatch("[0-9a-f]{40}", options.plugin_commit):
+        raise Refused("--plugin-commit must be a full commit hash")
 
     if options.command == "status":
         entry, matches = live.current()
@@ -332,8 +339,11 @@ def main(argv=None, live=None):
             backup = options.backup.resolve() if options.backup else None
             if backup and not (backup / "Info.plist").is_file():
                 raise Refused("--backup must be the Contents directory of an app")
-            live.refuse_reused_label(vars(options))
-            live.append(live.entry("record", vars(options), backup))
+            build = {"label": options.label, "commit": full_commit(options.commit),
+                     "plugin_commit": options.plugin_commit}
+            entry = live.entry("record", build, backup)
+            live.refuse_reused_label(build, entry["tree"])
+            live.append(entry)
         else:
             if bool(options.plugin) != bool(options.plugin_commit):
                 raise Refused("--plugin and --plugin-commit go together")
