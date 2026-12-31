@@ -115,9 +115,9 @@ final class SquirrelInputController: IMKInputController {
     cancelRollingCommit()
     let display = presentation
     let palette = paletteRevision
-    guard let panel = NSApp.squirrelAppDelegate.panel, panel.inputController === self,
+    guard let panel = NSApp.squirrelAppDelegate.panel, panel.inputController === self, panel.published == display,
           Self.activeController === self, validatesClient(), presentation == display,
-          palette == paletteRevision, panel.inputController === self, !panel.ignoresMouseEvents else { return false }
+          palette == paletteRevision, panel.published == display, !panel.ignoresMouseEvents else { return false }
     publishArchiveMetadata()
     guard action.perform(using: rimeAPI, session: session) else { return false }
     rimeUpdate()
@@ -1044,6 +1044,9 @@ private extension SquirrelInputController {
   func rimeUpdate(refresh: Bool = false, clearReservedComments: Bool = true, deleting: Bool = false) {
     separateInsertion()
     presentationRevision &+= 1
+    // Invalidate the previous menu before any client call can pump
+    // events using its hit targets against the new engine context.
+    if let panel = NSApp.squirrelAppDelegate.panel, panel.inputController === self { panel.resetInteraction() }
     let update = presentation
     let palette = paletteRevision
     if clearReservedComments {
@@ -1062,8 +1065,8 @@ private extension SquirrelInputController {
     }
     guard update == presentation, Self.activeController === self else { return }
     // The same IMK proxy may now point into a different application.
-    // Revalidate before observing or publishing the remaining spelling.
-    if committed != nil && hasPendingInput {
+    // Even a complete commit could otherwise clear the new app's mark.
+    if committed != nil {
       guard validatesClient(), update == presentation, Self.activeController === self else { return }
     }
 
@@ -1162,7 +1165,7 @@ private extension SquirrelInputController {
                    labels: menu.hidesChoices ? [] : labels, highlighted: highlighted, page: page,
                    lastPage: menu.hidesChoices || lastPage, update: true, collapsed: menu.hidesChoices)
       if update == presentation && palette == paletteRevision && panel.inputController === self {
-        panel.rollingMenu = menu
+        panel.publish(menu, for: update)
       }
       InputArchiveEngine.shared.markEndpoint("panel_update")
     }

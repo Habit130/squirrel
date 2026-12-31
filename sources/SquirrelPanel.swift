@@ -47,7 +47,8 @@ final class SquirrelPanel: NSPanel {
   var inputController: SquirrelInputController? {
     didSet { if oldValue !== inputController { resetInteraction() } }
   }
-  var rollingMenu = RollingCommit.Menu.normal
+  private(set) var rollingMenu = RollingCommit.Menu.normal
+  private(set) var published: CompositionPresentation?
 
   var position: NSRect
   private var screenRect: NSRect = .zero
@@ -140,7 +141,7 @@ final class SquirrelPanel: NSPanel {
   override func sendEvent(_ event: NSEvent) {
     // A queued exit or mouse-up can arrive after the menu was dismissed.
     // Do not redraw the previous page or act on its hit targets.
-    guard !ignoresMouseEvents, statusTimer == nil else {
+    guard published != nil, !ignoresMouseEvents, statusTimer == nil else {
       super.sendEvent(event)
       return
     }
@@ -214,9 +215,15 @@ final class SquirrelPanel: NSPanel {
 
   // A mouse release and partial scroll belong only to the menu on
   // which they started. Hover redraws preserve that menu.
-  private func resetInteraction() {
+  func resetInteraction() {
+    published = nil
     pressed = nil
     scrollDirection = .zero
+  }
+
+  func publish(_ menu: RollingCommit.Menu, for presentation: CompositionPresentation) {
+    rollingMenu = menu
+    if !ignoresMouseEvents && statusTimer == nil { published = presentation }
   }
 
   func hide(immediately: Bool = false) {

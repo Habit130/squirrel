@@ -311,12 +311,46 @@ enum InputArchiveFrontendHarness {
     checkRefreshDuringLookup(first, second, other)
     checkUntrackedFlag(first)
     checkWindowReturn(first, second, other)
+    checkMenuPublication(first)
     checkChordTransfer(first, other)
     first.activateServer(client)
     #if ROLLING_READER_PROBE
     delegate.installRimeNotificationHandler()
     checkRollingNotifications(first)
     #endif
+  }
+
+  static func checkMenuPublication(_ first: SquirrelInputController) {
+    first.activateServer(client)
+    client.reset()
+    type("ni")
+    sendKey(125, "\u{f701}")
+    let panel = NSApp.squirrelAppDelegate.panel
+    expect(panel?.published != nil, "expected a selectable page")
+    var interrupted = false
+    client.markedTextBarrier = {
+      interrupted = true
+      expect(panel?.published == nil && !first.selectCandidate(0), "old menu could select on a new spelling")
+    }
+    type("h")
+    expect(interrupted && client.inserts.isEmpty &&
+           first.compositionFinalizationState(rimeAvailable: true).pendingInput == "nih",
+           "reentrant selection changed the spelling")
+    client.markedTextBarrier = nil
+    clearComposition()
+    type("ni")
+    sendKey(125, "\u{f701}")
+    let bundle = client.bundle
+    var marks = -1
+    client.insertBarrier = {
+      marks = client.marked.count
+      client.bundle = "org.rime.rebound"
+    }
+    expect(first.selectCandidate(0) && client.inserts.count == 1, "new menu did not accept a selection")
+    expect(marks == client.marked.count, "a complete insertion cleared the new app's mark")
+    client.insertBarrier = nil
+    client.bundle = bundle
+    client.reset()
   }
 
   static func checkWindowReturn(_ first: SquirrelInputController, _ second: SquirrelInputController,
