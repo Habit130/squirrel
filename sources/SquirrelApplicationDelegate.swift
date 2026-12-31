@@ -252,9 +252,9 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
     // A TIS switch away on macOS 26 can leave an unfinished composition
     // behind (#1140). Explicit IMK deactivation has already consumed it.
     whileFinalizingSessions {
-      let displayed = panel?.inputController
       for controller in controllers {
-        controller.deactivateServer(controller === displayed ? controller.client() : nil)
+        // IMK's initial client can be stale after controller reuse.
+        controller.deactivateServer(nil)
       }
     }
   }

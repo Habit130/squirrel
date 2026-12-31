@@ -10,6 +10,41 @@ import AppKit
 
 struct SquirrelKeycode {
 
+  static func keyboardLayout(_ name: String?) -> String? {
+    guard let name, !name.isEmpty, name != "last" else { return nil }
+    if name == "default" { return "com.apple.keylayout.ABC" }
+    return name.hasPrefix("com.apple.keylayout.") ? name : "com.apple.keylayout.\(name)"
+  }
+
+  static func keyDown(_ event: NSEvent) -> (code: UInt32, modifiers: UInt32)? {
+    let modifiers = event.modifierFlags
+    guard !modifiers.contains(.command) else { return nil }
+    var characters = event.charactersIgnoringModifiers
+    let capitalModifiers = modifiers.isSubset(of: [.shift, .capsLock])
+    if let code = characters?.first,
+       (capitalModifiers && !code.isLetter) || (!capitalModifiers && !code.isASCII) {
+      characters = event.characters
+    }
+    guard let character = characters?.first else { return nil }
+    let code = osxKeycodeToRime(keycode: event.keyCode, keychar: character,
+                                shift: modifiers.contains(.shift), caps: modifiers.contains(.capsLock))
+    return code == 0 ? nil : (code, osxModifiersToRime(modifiers: modifiers))
+  }
+
+  static func modifierChanges(_ event: NSEvent, from last: NSEvent.ModifierFlags, send: (UInt32, UInt32) -> Void) {
+    var flags = osxModifiersToRime(modifiers: event.modifierFlags)
+    // Each changed modifier keeps its physical key. Remote-desktop keyCode 0 infers the left key.
+    let changes = ModifierPhysicalKeys.events(lastModifiers: last, modifiers: event.modifierFlags, eventKeyCode: event.keyCode)
+    for change in changes {
+      let code = osxKeycodeToRime(keycode: change.keyCode, keychar: nil, shift: false, caps: false)
+      if change.isCapsLock {
+        // Rime expects XK_Caps_Lock before the lock mask changes.
+        flags ^= kLockMask.rawValue
+      }
+      send(code, change.isRelease ? flags | kReleaseMask.rawValue : flags)
+    }
+  }
+
   static func osxModifiersToRime(modifiers: NSEvent.ModifierFlags) -> UInt32 {
     var ret: UInt32 = 0
     if modifiers.contains(.capsLock) {

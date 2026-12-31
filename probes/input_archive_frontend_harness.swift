@@ -306,10 +306,61 @@ enum InputArchiveFrontendHarness {
     client.insertBarrier = { first.commitComposition(client) }
     first.commitComposition(client)
     expect(client.inserts == ["ni", "ni"], "reentrant finalization duplicated or lost input")
+    checkClientReplacement(first, delegate: delegate)
+    first.activateServer(client)
     #if ROLLING_READER_PROBE
     delegate.installRimeNotificationHandler()
     checkRollingNotifications(first)
     #endif
+  }
+
+  // IMK may reuse a controller without first deactivating the old client.
+  // Keep the Rime session, while giving each client only its own spelling.
+  static func checkClientReplacement(_ first: SquirrelInputController, delegate: SquirrelApplicationDelegate) {
+    let letter = keyEvent(keyCode: 4, characters: "h", flags: [])
+    let shortcut = keyEvent(keyCode: 8, characters: "c", flags: .command)
+    func pending() -> String? { first.compositionFinalizationState(rimeAvailable: true).pendingInput }
+    for bundle in [client.bundle, "org.rime.reused"] {
+      let next = RecordingTextClient()
+      next.bundle = bundle
+      client.reset()
+      first.activateServer(client)
+      type("ni")
+      if bundle != client.bundle { client.insertBarrier = { first.deactivateServer(client) } }
+      expect(first.handle(letter, client: next), "replacement client lost its letter")
+      expect(client.inserts == ["ni"] && next.inserts.isEmpty && pending() == "h", "inherited another client's input")
+      first.commitComposition(client)
+      first.deactivateServer(client)
+      expect(pending() == "h", "late old callback closed the new spelling")
+      first.commitComposition(next)
+      expect(client.inserts == ["ni"] && next.inserts == ["h"], "delivered raw input to the wrong client")
+
+      first.activateServer(client)
+      type("ni")
+      expect(!first.handle(shortcut, client: next), "client transfer consumed Command")
+      delegate.finalizeStrandedComposition(inputSourceID: "com.apple.keylayout.ABC")
+      expect(client.inserts == ["ni", "ni"] && next.inserts == ["h"], "shortcut transferred old text to a new client")
+    }
+    let next = RecordingTextClient()
+    next.bundle = "org.rime.reactivated"
+    next.bundleBarrier = { first.activateServer(next) }
+    expect(first.handle(letter, client: next) && pending() == "h", "nested activation lost the first key after reuse")
+    first.deactivateServer(next)
+    expect(next.inserts == ["h"], "first key was not delivered once")
+    let flags = NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: .option, timestamp: 0,
+                                windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "",
+                                isARepeat: false, keyCode: 58)!
+    client.bundleBarrier = { first.activateServer(client) }
+    expect(!first.handle(flags, client: client) && first.handle(flags, client: client),
+           "nested activation skipped a modifier change after reuse")
+    client.reset()
+    type("ni")
+    let original = client.bundle
+    client.bundle = "org.rime.rebound"
+    expect(!first.handle(shortcut, client: client), "rebound proxy consumed a shortcut")
+    expect(pending()?.isEmpty == true && client.inserts.isEmpty, "rebound proxy inherited old input")
+    first.deactivateServer(client)
+    client.bundle = original
   }
 
   static func bootstrap() -> Bool {

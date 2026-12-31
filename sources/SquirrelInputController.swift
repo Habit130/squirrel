@@ -15,6 +15,7 @@ final class SquirrelInputController: IMKInputController {
   private static var action: CompositionAction?
 
   private weak var client: IMKTextInput?
+  private weak var closingClient: IMKTextInput?
   private let rimeAPI: RimeApi_stdbool = rime_get_api_stdbool().pointee
   private var preedit: String = ""
   private var selRange: NSRange = .empty
@@ -51,7 +52,7 @@ final class SquirrelInputController: IMKInputController {
     guard let event, NSApp.squirrelAppDelegate.acceptsInput else { return false }
     let outer = beginAction("key_handler", timestamp: event.timestamp)
     defer { finishAction(outer) }
-    beginRollingEvent(for: sender)
+    guard beginRollingEvent(for: sender) else { return false }
     InputArchiveEngine.shared.notePendingOperation(archiveOperation(for: event))
     let modifiers = event.modifierFlags
 
@@ -74,56 +75,18 @@ final class SquirrelInputController: IMKInputController {
         handled = true
         break
       }
-      var rimeModifiers: UInt32 = SquirrelKeycode.osxModifiersToRime(modifiers: modifiers)
-      // Each changed modifier keeps its own physical key. Remote-desktop keyCode 0 infers the left-side key.
-      let modifierEvents = ModifierPhysicalKeys.events(
-        lastModifiers: lastModifiers,
-        modifiers: modifiers,
-        eventKeyCode: event.keyCode
-      )
-      for modifierEvent in modifierEvents {
-        let rimeKeycode = SquirrelKeycode.osxKeycodeToRime(
-          keycode: modifierEvent.keyCode, keychar: nil, shift: false, caps: false
-        )
-        if modifierEvent.isCapsLock {
-          // Rime expects XK_Caps_Lock before the lock mask changes; NSFlagsChanged has already applied it.
-          rimeModifiers ^= kLockMask.rawValue
-          _ = processKey(rimeKeycode, modifiers: rimeModifiers)
-        } else if modifierEvent.isRelease {
-          _ = processKey(rimeKeycode, modifiers: rimeModifiers | kReleaseMask.rawValue)
-        } else {
-          _ = processKey(rimeKeycode, modifiers: rimeModifiers)
-        }
+      SquirrelKeycode.modifierChanges(event, from: lastModifiers) { code, flags in
+        _ = processKey(code, modifiers: flags)
       }
-
       lastModifiers = modifiers
       rimeUpdate()
 
     case .keyDown:
-      // Let client apps handle Command shortcuts.
-      if modifiers.contains(.command) {
-        break
-      }
-
-      let keyCode = event.keyCode
-      var keyChars = event.charactersIgnoringModifiers
-      let capitalModifiers = modifiers.isSubset(of: [.shift, .capsLock])
-      if let code = keyChars?.first,
-         (capitalModifiers && !code.isLetter) || (!capitalModifiers && !code.isASCII) {
-        keyChars = event.characters
-      }
-      if let char = keyChars?.first {
-        let rimeKeycode = SquirrelKeycode.osxKeycodeToRime(keycode: keyCode, keychar: char,
-                                                           shift: modifiers.contains(.shift),
-                                                           caps: modifiers.contains(.capsLock))
-        if rimeKeycode != 0 {
-          let rimeModifiers = SquirrelKeycode.osxModifiersToRime(modifiers: modifiers)
-          handled = processKey(rimeKeycode, modifiers: rimeModifiers)
-          rimeUpdate(deleting: keyCode == 51 || keyCode == 117)
-          if RollingCommit.canRequest(handled: handled, key: rimeKeycode, modifiers: rimeModifiers) {
-            requestRollingCommit(after: generation, timestamp: event.timestamp)
-          }
-        }
+      guard let key = SquirrelKeycode.keyDown(event) else { return false }
+      handled = processKey(key.code, modifiers: key.modifiers)
+      rimeUpdate(deleting: event.keyCode == 51 || event.keyCode == 117)
+      if RollingCommit.canRequest(handled: handled, key: key.code, modifiers: key.modifiers) {
+        requestRollingCommit(after: generation, timestamp: event.timestamp)
       }
 
     default:
@@ -190,18 +153,8 @@ final class SquirrelInputController: IMKInputController {
   }
 
   override func activateServer(_ sender: Any!) {
-    guard NSApp.squirrelAppDelegate.acceptsInput else { return }
-    beginRollingEvent(for: sender)
-    guard applyClientAppOptions() else { return }
-    var keyboardLayout = NSApp.squirrelAppDelegate.config?.getString("keyboard_layout") ?? ""
-    if keyboardLayout == "last" || keyboardLayout == "" {
-      keyboardLayout = ""
-    } else if keyboardLayout == "default" {
-      keyboardLayout = "com.apple.keylayout.ABC"
-    } else if !keyboardLayout.hasPrefix("com.apple.keylayout.") {
-      keyboardLayout = "com.apple.keylayout.\(keyboardLayout)"
-    }
-    if keyboardLayout != "" {
+    guard NSApp.squirrelAppDelegate.acceptsInput, beginRollingEvent(for: sender), applyClientAppOptions() else { return }
+    if let keyboardLayout = SquirrelKeycode.keyboardLayout(NSApp.squirrelAppDelegate.config?.getString("keyboard_layout")) {
       let target = presentation
       client?.overrideKeyboard(withKeyboardNamed: keyboardLayout)
       guard stillActive(target) else { return }
@@ -237,6 +190,7 @@ final class SquirrelInputController: IMKInputController {
   }
 
   override func deactivateServer(_ sender: Any!) {
+    guard ownsClient(sender) else { return }
     if Self.activeController === self { Self.activeController = nil }
     hidePalettes()
     // Global finalization observes its terminal outcome before the continuity
@@ -314,9 +268,9 @@ final class SquirrelInputController: IMKInputController {
   }
 
   override func commitComposition(_ sender: Any!) {
+    guard ownsClient(sender) else { return }
     presentationRevision &+= 1
     cancelRollingCommit()
-    self.client ?= sender as? IMKTextInput
     guard NSApp.squirrelAppDelegate.rimeAvailable, session != 0 else { return }
     let observing = ownsObservation
     let outer = beginAction("raw_finalization")
@@ -467,16 +421,52 @@ extension SquirrelInputController {
 }
 
 extension SquirrelInputController {
-  // IMK can activate a second controller before deactivating the first.
-  // Even a shortcut that never draws a new panel transfers input focus.
-  private func beginRollingEvent(for sender: Any?) {
-    // IMK may activate the same client during any of its own calls. It
-    // cancels the read but leaves a key or display in progress intact.
-    let incoming = (sender as? IMKTextInput) ?? client
-    if Self.activeController !== self || incoming !== client {
-      retirePresentation()
+  // A late callback from a replaced text client cannot adopt or close
+  // the current spelling. A missing weak client uses the unavailable path.
+  private func ownsClient(_ sender: Any?) -> Bool {
+    guard let sender = sender as? IMKTextInput, let client else { return true }
+    return sender === client && sender !== closingClient
+  }
+
+  // End the old client's spelling before replacing the weak reference.
+  // Keep the session and the applied options for AppRetarget's normal diff.
+  private func replaceClient(with incoming: IMKTextInput) -> Bool {
+    cancelRollingCommit()
+    clearChord()
+    retirePresentation()
+    if session != 0, rimeAPI.find_session(session),
+       let input = rimeAPI.get_input(session), input.pointee != 0 {
+      let old = presentation
+      let active = Self.activeController
+      let previous = closingClient
+      closingClient = client
+      defer { closingClient = previous }
+      commitRawFinalization(String(cString: input), schema: currentOperationSchema())
+      // insertText may synchronously activate the destination, start a
+      // different composition or finish the entire session.
+      guard NSApp.squirrelAppDelegate.acceptsInput, session == old.session,
+            rimeAPI.find_session(session), rimeAPI.get_input(session)?.pointee == 0 else { return false }
+      if client === incoming && Self.activeController === self { return true }
+      guard active === Self.activeController, presentation.client == old.client, currentApp == old.application else { return false }
+    }
+    if ownsObservation {
+      if insertion != nil { finishInsertion { InputArchiveEngine.shared.noteEmptyInputBoundary() } }
+      InputArchiveEngine.shared.noteContinuityCut("retarget")
     }
     client = incoming
+    return true
+  }
+
+  // IMK can activate a second controller before deactivating the first.
+  // Even a shortcut that never draws a new panel transfers input focus.
+  private func beginRollingEvent(for sender: Any?) -> Bool {
+    // IMK may activate the same client during any of its own calls. It
+    // cancels the read but leaves a key or display in progress intact.
+    if let incoming = sender as? IMKTextInput, incoming !== client {
+      guard replaceClient(with: incoming) else { return false }
+    } else if Self.activeController !== self {
+      retirePresentation()
+    }
     if Self.activeController !== self {
       if let previous = Self.observationController, previous !== self {
         previous.parkedObservation = previous.insertion == nil ? ObservationOwner() : nil
@@ -494,7 +484,11 @@ extension SquirrelInputController {
         if let parkedObservation, parkedObservation.canResume {
           let engine = InputArchiveEngine.shared
           engine.lock.lock()
-          parkedObservation.apply(to: engine)
+          // Resume the process in the fresh segment. Only a late terminal
+          // may refer to the update chain of the interrupted window.
+          engine.processId = parkedObservation.process
+          engine.processOpen = true
+          engine.parentUpdateId = nil
           engine.lock.unlock()
         } else {
           InputArchiveEngine.shared.markCompositionUnobserved()
@@ -507,6 +501,7 @@ extension SquirrelInputController {
       Self.observationController = self
     }
     cancelRollingCommit()
+    return true
   }
 
   func cancelRollingCommit() {
@@ -754,6 +749,9 @@ private extension SquirrelInputController {
     if observing {
       let remaining = !raw && rimeAPI.get_input(session).map { $0.pointee != 0 } == true
       insertion = CompositionInsertion(hasRemainder: remaining, excluded: !eligible || archive.compositionUnobserved)
+      // A nested refresh or global finalization can observe the suffix
+      // inside insertText, even before another key publishes metadata.
+      if remaining && !eligible { archive.markCompositionUnobserved() }
     }
     preedit = ""
     guard let client else {
@@ -767,10 +765,12 @@ private extension SquirrelInputController {
     client.insertText(text, replacementRange: .empty)
     let returned = InputArchiveClock.now()
     let current = observing && ownsObservation && insertion != nil && identity.0 == observationIdentity.0
-    // Hiding the menu changes the presentation revision alone. The
-    // insertion still closes the same observation in that case.
+    // A new client can activate inside the old client's insertText.
+    // Only the interrupted owner may attest to that completed call.
+    let transferred = !current && owner != nil && self.client != nil && self.client !== client
+    let unchanged = self.client === client && currentApp == target.application
     let confirmed = eligible && (!current || identity == observationIdentity) &&
-      session == target.session && self.client === client && currentApp == target.application &&
+      session == target.session && (unchanged || transferred) &&
       NSApp.squirrelAppDelegate.rimeAvailable && currentOperationSchema() == schema
     func terminal() {
       archive.noteCommitCall(start: callStart, end: returned)
@@ -871,17 +871,24 @@ private extension SquirrelInputController {
       currentApp: currentApp,
       nextUnknownIndex: Self.unknownAppCnt
     )
-    // The first key can itself trigger activation. Accept the initial
-    // application name only when both calls identified the same target.
-    if target.application.isEmpty && !identity.appChanged { target.application = identity.name }
+    // The first key can itself finish activation, including after reuse.
+    // The client, session and presentation revision must still match.
+    if !identity.appChanged { target.application = identity.name }
     guard stillActive(target) else { return false }
     if !identity.appChanged, appliedAppOptions != nil, session != 0 {
       currentApp = identity.name
       Self.unknownAppCnt = identity.nextUnknownIndex
       return true
     }
-    if identity.appChanged && ownsObservation {
-      if !currentApp.isEmpty { retirePresentation() }
+    if identity.appChanged {
+      // The same proxy can report a different application. It no longer
+      // addresses the old app, so never deliver that spelling through it.
+      if !currentApp.isEmpty, session != 0, let input = rimeAPI.get_input(session), input.pointee != 0 {
+        clearChord()
+        rimeAPI.clear_composition(session)
+        noteUnavailable(schema: currentOperationSchema())
+      }
+      if !preedit.isEmpty { retirePresentation() }
       InputArchiveEngine.shared.noteContinuityCut("retarget")
     }
     let incoming = NSApp.squirrelAppDelegate.config?.getAppOptions(identity.name) ?? [:]
