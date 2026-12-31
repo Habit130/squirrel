@@ -93,7 +93,7 @@ final class SquirrelPanel: NSPanel {
   }
 
   var showsFirstCandidate: Bool {
-    isVisible && contentView?.isHidden == false && page == 0 &&
+    isVisible && alphaValue > 0 && contentView?.isHidden == false && page == 0 &&
       index == 0 && cursorIndex == 0 && !candidates.isEmpty
   }
 

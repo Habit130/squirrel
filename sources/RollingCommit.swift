@@ -8,6 +8,10 @@ import Foundation
 /// One outstanding read for a displayed Rime menu. The plugin owns the word
 /// boundaries and candidate. This handoff contains neither text nor a timer.
 struct RollingCommit {
+  enum Decision {
+    case ignore, refine, finish
+  }
+
   struct Destination: Equatable {
     let session: UInt
     let client: ObjectIdentifier
@@ -21,6 +25,7 @@ struct RollingCommit {
     let destination: Destination
     let marked: NSRange
     let canExtend: Bool
+    var refining = false
   }
 
   private var pending: Request?
@@ -69,17 +74,23 @@ struct RollingCommit {
   }
 
   // The IMK call that obtains the marked range can reenter the controller.
-  // Recheck ownership and take the ticket before touching the engine.
-  mutating func take(_ ticket: String, at destination: Destination, markedRange: NSRange, now: TimeInterval) -> Bool {
-    guard let request = pending, matches(ticket, at: destination) else { return false }
-    cancel()
-    guard request.marked == markedRange else { return false }
-    // A fast prediction for a spelling that can still grow (xian → xiang)
-    // can arrive inside one normal keystroke. Discard it, without scheduling
-    // a retry. The shorter of two gaps or median of three resists a pause.
-    if request.canExtend, let lastLetter, !intervals.isEmpty {
-      return now - lastLetter.time > intervals.sorted()[(intervals.count - 1) / 2]
+  // Only a new event interrupts the cadence. Consuming a result between two
+  // keystrokes must not make the next key look like a fresh session.
+  mutating func resolve(_ ticket: String, at destination: Destination, markedRange: NSRange,
+                        now: TimeInterval, refined: Bool) -> Decision {
+    guard var request = pending, matches(ticket, at: destination),
+          request.refining == refined else { return .ignore }
+    pending = nil
+    guard request.marked == markedRange else { return .ignore }
+    // For an open spelling (youxian → youxiang), use a fast answer to
+    // prepare the next clause. Only another real result can finish it.
+    if request.canExtend, let lastLetter, !intervals.isEmpty,
+       now - lastLetter.time <= intervals.sorted()[(intervals.count - 1) / 2] {
+      guard !refined else { return .ignore }
+      request.refining = true
+      pending = request
+      return .refine
     }
-    return true
+    return .finish
   }
 }

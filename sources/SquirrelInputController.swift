@@ -488,15 +488,22 @@ extension SquirrelInputController {
     rimeAPI.set_property(session, "rolling_commit_project", ticket)
   }
 
-  func finishRollingCommit(_ ticket: String, for sessionId: RimeSessionId, received: TimeInterval) {
+  func finishRollingCommit(_ ticket: String, for sessionId: RimeSessionId, received: TimeInterval, refined: Bool) {
     guard session == sessionId, let client, let destination = rollingDestination,
           rollingCommit.matches(ticket, at: destination) else { return }
     let marked = client.markedRange()
     let bundle = client.bundleIdentifier()
     let target = AppRetarget.resolveApp(bundleIdentifier: bundle, currentApp: currentApp, nextUnknownIndex: Self.unknownAppCnt)
-    guard !target.appChanged,
-          rollingDestination == destination,
-          rollingCommit.take(ticket, at: destination, markedRange: marked, now: received) else { return }
+    guard !target.appChanged, rollingDestination == destination else { return }
+    switch rollingCommit.resolve(ticket, at: destination, markedRange: marked, now: received, refined: refined) {
+    case .ignore:
+      return
+    case .refine:
+      rimeAPI.set_property(session, "rolling_commit_refine", ticket)
+      return
+    case .finish:
+      break
+    }
     // The processor rechecks the exact menu before sending. Consume through
     // the same path as a key, without synthesizing an explicit selection.
     withExtendedLifetime(client) {

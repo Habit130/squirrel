@@ -59,6 +59,7 @@ scripts/live.py rollback                                  # 回到上一个版�
 词边界和候选顺序由[插件](https://github.com/Habit130/librime-llm-rerank/blob/master/docs/rolling-commit.md)决定。
 启用 `rolling_commit` 后，可以连续输入 `womenmingtian`。前词“我们”稳定后，后续按键将它送入文本框，
 剩下的拼音继续组词。最后的“明天”可以随后台推理完成而上屏。没有固定等待时间，也不会模拟空格。
+首选模式默认至少两字成组，切分也会给下文留下至少两字。单字可以接着打，或手动确认。
 拼音仍有多种延长方式，偶尔会提前断词。已送入文本框的字按普通文本修改。
 
 尾词自动上屏需要同时启用插件的 `rolling_commit/finish_word` 和 `selective_choice`，并使用支持
@@ -72,9 +73,10 @@ scripts/live.py rollback                                  # 回到上一个版�
 2. 插件确认全拼后，对仍可能延长的输入返回同编号的 `rolling_commit_open`，其余返回
    `rolling_commit_check`。前端保存会话、文本客户端、输入源和标记范围后，才用
    `rolling_commit_project` 发起末词推理。每次按键或手动选词都撤销上一笔请求。
-3. 收到 `rolling_commit_ready` 只代表推理已完成。对于可能延长的拼音（如 `xian` 后面还可以跟
-   `g`），如果结果在最近一次正常按键间隔内就到达，前端丢弃这次结果。间隔取最近三次连打的
-   中位数，只有两次时取较短的一次。只在收到结果时检查，不另设定时器，也不会事后重试。
+3. 收到 `rolling_commit_ready` 时，如果拼音仍可延长（如 `youxian` 后面还可以跟 `g`），
+   前端会对照最近三次连打间隔的中位数，只有两次时取较短的一次。结果来得太早时，用
+   `rolling_commit_refine` 请求预读标点后的上文。仅当这次计算返回 `rolling_commit_refined`
+   时再检查一次。两次都太快则继续保留拼音。没有定时器，推理结果不会打断按键节奏。
 4. 在主队列重新核对目标、标记范围和首选状态，再将同一编号交给 `rolling_commit_finish`。
    插件复核菜单并完成提交，控制器沿用按键处理中的 `rimeUpdate()` 取出文字。没有结果、停笔信号
    不足或目标已变时，仍可继续输入或手动选词。
