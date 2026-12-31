@@ -16,7 +16,16 @@ struct RollingCommit {
   }
 
   private(set) var generation: UInt = 0
-  private var pending: (ticket: String, destination: Destination, marked: NSRange)?
+  private struct Request {
+    let ticket: String
+    let destination: Destination
+    let marked: NSRange
+    let canExtend: Bool
+  }
+
+  private var pending: Request?
+  private var lastLetter: (time: TimeInterval, generation: UInt)?
+  private var intervals = [TimeInterval]()
 
   mutating func cancel() {
     generation &+= 1
@@ -35,12 +44,23 @@ struct RollingCommit {
     return value
   }
 
-  mutating func request(_ ticket: String, at destination: Destination, markedRange: NSRange, after event: UInt) -> Bool {
+  mutating func letter(at time: TimeInterval) {
+    if let lastLetter, lastLetter.generation &+ 1 == generation, time > lastLetter.time {
+      intervals.append(time - lastLetter.time)
+      if intervals.count > 3 { intervals.removeFirst() }
+    } else {
+      intervals.removeAll(keepingCapacity: true)
+    }
+    lastLetter = (time, generation)
+  }
+
+  mutating func request(_ ticket: String, at destination: Destination, markedRange: NSRange,
+                        canExtend: Bool, after event: UInt) -> Bool {
     guard event == generation, pending == nil,
           destination.session != 0, destination.markedLength > 0,
           markedRange.location != NSNotFound, markedRange.location >= 0,
           markedRange.length == destination.markedLength else { return false }
-    pending = (ticket, destination, markedRange)
+    pending = Request(ticket: ticket, destination: destination, marked: markedRange, canExtend: canExtend)
     return true
   }
 
@@ -50,10 +70,16 @@ struct RollingCommit {
 
   // The IMK call that obtains the marked range can reenter the controller.
   // Recheck ownership and take the ticket before touching the engine.
-  mutating func take(_ ticket: String, at destination: Destination, markedRange: NSRange) -> Bool {
-    guard matches(ticket, at: destination) else { return false }
-    let unchanged = pending?.marked == markedRange
+  mutating func take(_ ticket: String, at destination: Destination, markedRange: NSRange, now: TimeInterval) -> Bool {
+    guard let request = pending, matches(ticket, at: destination) else { return false }
     cancel()
-    return unchanged
+    guard request.marked == markedRange else { return false }
+    // A fast prediction for a spelling that can still grow (xian → xiang)
+    // can arrive inside one normal keystroke. Discard it, without scheduling
+    // a retry. The shorter of two gaps or median of three resists a pause.
+    if request.canExtend, let lastLetter, !intervals.isEmpty {
+      return now - lastLetter.time > intervals.sorted()[(intervals.count - 1) / 2]
+    }
+    return true
   }
 }

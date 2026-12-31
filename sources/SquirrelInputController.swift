@@ -40,7 +40,6 @@ final class SquirrelInputController: IMKInputController {
   // swiftlint:disable:next cyclomatic_complexity
   override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
     cancelRollingCommit()
-    let generation = rollingCommit.generation
     guard let event = event else { return false }
     InputArchiveEngine.shared.beginAction("key_handler", eventTimestamp: event.timestamp)
     defer { InputArchiveEngine.shared.finishAction() }
@@ -57,6 +56,7 @@ final class SquirrelInputController: IMKInputController {
       }
     }
 
+    let generation = rollingCommit.generation
     self.client ?= sender as? IMKTextInput
     applyClientAppOptions()
 
@@ -113,7 +113,7 @@ final class SquirrelInputController: IMKInputController {
           handled = processKey(rimeKeycode, modifiers: rimeModifiers)
           rimeUpdate()
           if RollingCommit.canRequest(handled: handled, key: rimeKeycode, modifiers: rimeModifiers) {
-            requestRollingCommit(after: generation)
+            requestRollingCommit(after: generation, timestamp: event.timestamp)
           }
         }
       }
@@ -469,19 +469,26 @@ extension SquirrelInputController {
     return found ? RollingCommit.ticket(in: buffer) : nil
   }
 
-  private func requestRollingCommit(after generation: UInt) {
+  private func requestRollingCommit(after generation: UInt, timestamp: TimeInterval) {
     guard generation == rollingCommit.generation,
           let ticket = rollingTicket("rolling_commit_offer"),
           let client, let destination = rollingDestination else { return }
+    rollingCommit.letter(at: timestamp)
     rimeAPI.set_property(session, "rolling_commit_request", ticket)
     // Round-trip to the text client only for a complete spelling. It can
     // reenter handle(), invalidating the generation before we save the mark.
-    guard rollingTicket("rolling_commit_check") == ticket else { return }
+    let canExtend = rollingTicket("rolling_commit_open") == ticket
+    guard canExtend || rollingTicket("rolling_commit_check") == ticket else { return }
     let marked = client.markedRange()
-    _ = rollingCommit.request(ticket, at: destination, markedRange: marked, after: generation)
+    guard rollingDestination == destination,
+          rollingCommit.request(ticket, at: destination, markedRange: marked,
+                                canExtend: canExtend, after: generation) else { return }
+    // Only start the final read after saving the mark. Even an immediate
+    // completion cannot arrive inside the markedRange() call above.
+    rimeAPI.set_property(session, "rolling_commit_project", ticket)
   }
 
-  func finishRollingCommit(_ ticket: String, for sessionId: RimeSessionId) {
+  func finishRollingCommit(_ ticket: String, for sessionId: RimeSessionId, received: TimeInterval) {
     guard session == sessionId, let client, let destination = rollingDestination,
           rollingCommit.matches(ticket, at: destination) else { return }
     let marked = client.markedRange()
@@ -489,7 +496,7 @@ extension SquirrelInputController {
     let target = AppRetarget.resolveApp(bundleIdentifier: bundle, currentApp: currentApp, nextUnknownIndex: Self.unknownAppCnt)
     guard !target.appChanged,
           rollingDestination == destination,
-          rollingCommit.take(ticket, at: destination, markedRange: marked) else { return }
+          rollingCommit.take(ticket, at: destination, markedRange: marked, now: received) else { return }
     // The processor rechecks the exact menu before sending. Consume through
     // the same path as a key, without synthesizing an explicit selection.
     withExtendedLifetime(client) {

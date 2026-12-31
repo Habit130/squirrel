@@ -35,30 +35,50 @@ enum RollingCommitProbe {
     var state = RollingCommit()
     let interrupted = state.generation
     state.cancel()
-    precondition(!state.request("1 1", at: source, markedRange: marked, after: interrupted), "rendering reentered the controller")
-    precondition(state.request("1 2", at: source, markedRange: marked, after: state.generation))
+    precondition(!state.request("1 1", at: source, markedRange: marked, canExtend: false, after: interrupted), "rendering reentered the controller")
+    precondition(state.request("1 2", at: source, markedRange: marked, canExtend: false, after: state.generation))
     state.cancel()
-    precondition(state.request("1 3", at: source, markedRange: marked, after: state.generation))
-    precondition(!state.take("1 2", at: source, markedRange: marked), "stale reader result")
+    precondition(state.request("1 3", at: source, markedRange: marked, canExtend: false, after: state.generation))
+    precondition(!state.take("1 2", at: source, markedRange: marked, now: 1), "stale reader result")
     for other in [moved, recreated, changed, switched] {
-      precondition(!state.take("1 3", at: other, markedRange: marked))
+      precondition(!state.take("1 3", at: other, markedRange: marked, now: 1))
     }
-    precondition(state.take("1 3", at: source, markedRange: marked))
-    precondition(!state.take("1 3", at: source, markedRange: marked), "duplicate response")
+    precondition(state.take("1 3", at: source, markedRange: marked, now: 1))
+    precondition(!state.take("1 3", at: source, markedRange: marked, now: 1), "duplicate response")
 
     for invalid in [NSRange(location: NSNotFound, length: 3), NSRange(location: 0, length: NSNotFound),
                     NSRange(location: 0, length: 0), NSRange(location: 0, length: 2)] {
-      precondition(!state.request("1 4", at: source, markedRange: invalid, after: state.generation))
-      precondition(state.request("1 4", at: source, markedRange: marked, after: state.generation))
-      precondition(!state.take("1 4", at: source, markedRange: invalid))
+      precondition(!state.request("1 4", at: source, markedRange: invalid, canExtend: false, after: state.generation))
+      precondition(state.request("1 4", at: source, markedRange: marked, canExtend: false, after: state.generation))
+      precondition(!state.take("1 4", at: source, markedRange: invalid, now: 1))
       precondition(!state.matches("1 4", at: source))
     }
-    precondition(state.request("1 6", at: source, markedRange: marked, after: state.generation))
-    precondition(!state.take("1 6", at: source, markedRange: NSRange(location: 12, length: 3)), "moved mark")
-    precondition(state.request("1 5", at: source, markedRange: marked, after: state.generation))
+    precondition(state.request("1 6", at: source, markedRange: marked, canExtend: false, after: state.generation))
+    precondition(!state.take("1 6", at: source, markedRange: NSRange(location: 12, length: 3), now: 1), "moved mark")
+    precondition(state.request("1 5", at: source, markedRange: marked, canExtend: false, after: state.generation))
     precondition(state.matches("1 5", at: source))
     state.cancel()
-    precondition(!state.take("1 5", at: source, markedRange: marked), "client lookup reentered")
+    precondition(!state.take("1 5", at: source, markedRange: marked, now: 1), "client lookup reentered")
+    func letter(_ time: TimeInterval) {
+      state.cancel()
+      state.letter(at: time)
+    }
+    // Simulate xian, including a long gap at the start of the word.
+    for instant in [10.0, 10.75, 10.81, 10.87] { letter(instant) }
+    precondition(state.request("1 7", at: source, markedRange: marked, canExtend: true, after: state.generation))
+    precondition(!state.take("1 7", at: source, markedRange: marked, now: 10.91), "early answer between two keys")
+    precondition(!state.take("1 7", at: source, markedRange: marked, now: 11), "no delayed retry")
+    letter(10.93) // g
+    precondition(state.request("1 8", at: source, markedRange: marked, canExtend: false, after: state.generation))
+    precondition(state.take("1 8", at: source, markedRange: marked, now: 10.96), "closed spelling")
+    for instant in [20.0, 20.05, 20.10, 20.15] { letter(instant) }
+    precondition(state.request("1 9", at: source, markedRange: marked, canExtend: true, after: state.generation))
+    precondition(state.take("1 9", at: source, markedRange: marked, now: 20.23), "natural break after xian")
+    precondition(!state.take("1 9", at: source, markedRange: marked, now: 20.24), "delivered once")
+    state.cancel() // An intervening edit or session recreation breaks the cadence.
+    letter(30)
+    precondition(state.request("1 10", at: recreated, markedRange: marked, canExtend: true, after: state.generation))
+    precondition(state.take("1 10", at: recreated, markedRange: marked, now: 30.01), "first key of a new session")
     print("Rolling commit handoff passed")
   }
 }
