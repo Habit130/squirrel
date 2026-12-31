@@ -11,6 +11,7 @@ final class SquirrelInputController: IMKInputController {
   private static let keyRollOver = 50
   private static var unknownAppCnt: UInt = 0
   private static weak var activeController: SquirrelInputController?
+  private static weak var observationController: SquirrelInputController?
 
   private weak var client: IMKTextInput?
   private let rimeAPI: RimeApi_stdbool = rime_get_api_stdbool().pointee
@@ -44,6 +45,7 @@ final class SquirrelInputController: IMKInputController {
 
   // swiftlint:disable:next cyclomatic_complexity
   override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
+    guard NSApp.squirrelAppDelegate.acceptsInput else { return false }
     beginRollingEvent()
     guard let event = event else { return false }
     InputArchiveEngine.shared.beginAction("key_handler", eventTimestamp: event.timestamp)
@@ -131,6 +133,7 @@ final class SquirrelInputController: IMKInputController {
   }
 
   func selectCandidate(_ index: Int) -> Bool {
+    guard NSApp.squirrelAppDelegate.acceptsInput else { return false }
     cancelRollingCommit()
     InputArchiveEngine.shared.beginAction("mouse_selection", eventTimestamp: nil)
     defer { InputArchiveEngine.shared.finishAction() }
@@ -145,6 +148,7 @@ final class SquirrelInputController: IMKInputController {
 
   // swiftlint:disable:next identifier_name
   func page(up: Bool) -> Bool {
+    guard NSApp.squirrelAppDelegate.acceptsInput else { return false }
     cancelRollingCommit()
     InputArchiveEngine.shared.beginAction("paging", eventTimestamp: nil)
     defer { InputArchiveEngine.shared.finishAction() }
@@ -159,6 +163,7 @@ final class SquirrelInputController: IMKInputController {
   }
 
   func moveCaret(forward: Bool) -> Bool {
+    guard NSApp.squirrelAppDelegate.acceptsInput else { return false }
     cancelRollingCommit()
     publishArchiveMetadata()
     let currentCaretPos = rimeAPI.get_caret_pos(session)
@@ -184,6 +189,7 @@ final class SquirrelInputController: IMKInputController {
   }
 
   override func activateServer(_ sender: Any!) {
+    guard NSApp.squirrelAppDelegate.acceptsInput else { return }
     beginRollingEvent()
     presentationRevision &+= 1
     self.client ?= sender as? IMKTextInput
@@ -237,6 +243,7 @@ final class SquirrelInputController: IMKInputController {
     // composition it closes.
     commitComposition(sender)
     if Self.activeController == nil && ownsObservation {
+      Self.observationController = nil
       InputArchiveEngine.shared.noteContinuityCut("deactivation")
       InputArchiveEngine.shared.invalidateMetadata()
     }
@@ -374,7 +381,7 @@ final class SquirrelInputController: IMKInputController {
   private(set) var specialCommentIndices: [ReservedPropertyKey: Set<Int>] = [:]
 
   func handleReservedProperty(key rawKey: String, value rawValue: String, for sessionId: RimeSessionId) throws(ReservedPropertyError) {
-    guard session == sessionId, session != 0, rimeAPI.find_session(session) else { return }
+    guard NSApp.squirrelAppDelegate.acceptsInput, session == sessionId, session != 0, rimeAPI.find_session(session) else { return }
     guard let key = ReservedPropertyKey(rawValue: rawKey) else { throw .unknownInput(rawKey) }
     let parsed = try ReservedPropertyValue.parse(rawValue)
     switch key {
@@ -390,7 +397,9 @@ final class SquirrelInputController: IMKInputController {
   deinit {
     destroySession()
   }
+}
 
+extension SquirrelInputController {
   // periphery:ignore
   func archiveSelectSchema(_ schema: String) -> Bool {
     guard session != 0 else { return false }
@@ -468,7 +477,7 @@ extension SquirrelInputController {
   // Even a shortcut that never draws a new panel transfers input focus.
   private func beginRollingEvent() {
     if Self.activeController !== self {
-      if let previous = Self.activeController ?? NSApp.squirrelAppDelegate.panel?.inputController, previous !== self {
+      if let previous = Self.observationController, previous !== self {
         InputArchiveEngine.shared.noteContinuityCut("deactivation")
         // A shortcut in the new window may be the only event before
         // deactivation. Retain the old owner for raw finalization only.
@@ -485,6 +494,7 @@ extension SquirrelInputController {
       Self.activeController?.presentationRevision &+= 1
       Self.activeController?.cancelRollingCommit()
       Self.activeController = self
+      Self.observationController = self
     }
     cancelRollingCommit()
   }
@@ -514,7 +524,7 @@ extension SquirrelInputController {
 
   private func rollingDestination(for ticket: String) -> RollingCommit.Destination? {
     let delegate = NSApp.squirrelAppDelegate
-    guard Self.activeController === self, delegate.rimeAvailable, session != 0, let client,
+    guard Self.activeController === self, delegate.acceptsInput, session != 0, let client,
           let panel = delegate.panel, panel.inputController === self,
           !preedit.isEmpty, chordKeyCount == 0,
           panel.rollingMenu.allows(ticket, visible: panel.showsFirstCandidate(inlinePreview: inlineCandidate ? preedit : nil)),
@@ -595,13 +605,9 @@ extension SquirrelInputController {
 
 private extension SquirrelInputController {
 
-  // A late deactivation still finalizes its own client, but the next
-  // controller may already be using the shared observation state.
-  var ownsObservation: Bool {
-    if let active = Self.activeController { return active === self }
-    let owner = NSApp.squirrelAppDelegate.panel?.inputController
-    return owner == nil || owner === self
-  }
+  // A controller retains observation through its own finalization. A stale
+  // panel may still route raw text to the client, never restore ownership.
+  var ownsObservation: Bool { Self.observationController === self }
 
   private var observationIdentity: (String, String, String) {
     let engine = InputArchiveEngine.shared
@@ -636,9 +642,12 @@ private extension SquirrelInputController {
     let callStart = InputArchiveClock.now()
     client.insertText(text, replacementRange: .empty)
     insertingObservedText = false
-    guard observing, ownsObservation, target == presentation, identity == observationIdentity else { return }
+    guard observing, ownsObservation, identity == observationIdentity else { return }
     archive.noteCommitCall(start: callStart, end: InputArchiveClock.now())
-    guard eligible, currentOperationSchema() == schema else {
+    // Hiding the menu changes the presentation revision alone. The
+    // insertion still closes the same observation in that case.
+    guard eligible, session == target.session, self.client === client, currentApp == target.application,
+          NSApp.squirrelAppDelegate.rimeAvailable, currentOperationSchema() == schema else {
       archive.recordUnknown(schema: "")
       return
     }
@@ -651,7 +660,7 @@ private extension SquirrelInputController {
 
   func onChordTimer(_: Timer) {
     var processedKeys = false
-    if chordKeyCount > 0 && session != 0 {
+    if NSApp.squirrelAppDelegate.acceptsInput && chordKeyCount > 0 && session != 0 {
       // Chord typing releases are synthesized after the configured timeout.
       for i in 0..<chordKeyCount {
         publishArchiveMetadata()
@@ -699,6 +708,7 @@ private extension SquirrelInputController {
 
   func createSession() {
     cancelRollingCommit()
+    guard NSApp.squirrelAppDelegate.acceptsInput else { return }
     if ownsObservation { InputArchiveEngine.shared.noteContinuityCut("session_recreation") }
     appliedAppOptions = nil
     appOptionDefaults = [:]
@@ -786,7 +796,9 @@ private extension SquirrelInputController {
   func destroySession() {
     cancelRollingCommit()
     if session != 0 {
-      _ = rimeAPI.destroy_session(session)
+      if (NSApp?.delegate as? SquirrelApplicationDelegate)?.rimeAvailable == true {
+        _ = rimeAPI.destroy_session(session)
+      }
       session = 0
     }
     clearChord()
@@ -1062,7 +1074,7 @@ private extension SquirrelInputController {
   private func handleASCIIModeToggle(_ notification: Notification) {
     cancelRollingCommit()
     guard let enableASCII = notification.object as? Bool else { return }
-    guard session != 0 && rimeAPI.find_session(session) else { return }
+    guard NSApp.squirrelAppDelegate.acceptsInput, session != 0 && rimeAPI.find_session(session) else { return }
 
     rimeAPI.set_option(session, "ascii_mode", enableASCII)
     rimeUpdate()
@@ -1070,7 +1082,7 @@ private extension SquirrelInputController {
 
   private func reportASCIIMode(_: Notification) {
     guard client != nil else { return }
-    guard session != 0 && rimeAPI.find_session(session) else { return }
+    guard NSApp.squirrelAppDelegate.acceptsInput, session != 0 && rimeAPI.find_session(session) else { return }
 
     let isASCIIMode = rimeAPI.get_option(session, "ascii_mode")
     let status = isASCIIMode ? "ascii" : "nascii"

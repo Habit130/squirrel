@@ -32,6 +32,8 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
   let rimeAPI: RimeApi_stdbool = rime_get_api_stdbool().pointee
   // librime calls are illegal after finalize until the next initialize.
   private(set) var rimeAvailable = false
+  private var finalizingSessions = false
+  var acceptsInput: Bool { rimeAvailable && !finalizingSessions }
   var config: SquirrelConfig?
   var panel: SquirrelPanel?
   var enableNotifications = false
@@ -226,6 +228,11 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
   }
 
   func applyGlobalLifecycle(_ operation: GlobalLifecycleOperation) {
+    // insertText can synchronously deliver a new event to any controller.
+    // Do not consume that event in a session the backend is about to drop.
+    let wasFinalizing = finalizingSessions
+    finalizingSessions = true
+    defer { finalizingSessions = wasFinalizing }
     CompositionFinalization.perform(operation, on: self)
   }
 
@@ -455,9 +462,9 @@ extension SquirrelApplicationDelegate: CompositionFinalizationHost {
       startRime(fullCheck: true)
       loadSettings()
     case .syncUserData:
-      _ = rimeAPI.sync_user_data()
+      if rimeAvailable { _ = rimeAPI.sync_user_data() }
     case .cleanupAllSessions:
-      rimeAPI.cleanup_all_sessions()
+      if rimeAvailable { rimeAPI.cleanup_all_sessions() }
     case .shutdown:
       shutdownRime()
     }
