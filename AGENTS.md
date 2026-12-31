@@ -100,6 +100,7 @@ Every review, the blind review included, checks these Squirrel-specific expectat
 
 | Work | Repository context |
 | --- | --- |
+| Repository roles, branches, versions, or updating the input method on this Mac | `docs/development.md`; install only through `scripts/live.py`, with habit's go-ahead |
 | Swift/IMK lifecycle, keys, candidate UI, configuration, installer commands or manual validation | `.agents/skills/squirrel-input-method-architecture/SKILL.md` |
 | Ranking, semantic memory or LM integration | `CONTEXT.md`, applicable `docs/adr/`, and `docs/reranker-public-contract.md` |
 | Personal BGE experiment | `docs/personal-experiment-profile.md` in addition to the ranking context |

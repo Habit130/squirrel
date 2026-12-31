@@ -1,7 +1,7 @@
 #!/bin/sh
 # Local required checks for agov, run from a clean export of the commit.
 #   --probes     compile and run the isolated frontend seam probes
-#   --contracts  check dependency pins, update channel, recipes and the reranker contract
+#   --contracts  check dependency pins, update channel, recipes, the reranker contract and live.py
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -26,6 +26,7 @@ case "${1-}" in
     bash package/check_update_channel
     bash package/check_bundled_recipes
     python3 -I -B scripts/check-reranker-public-contract.py
+    python3 -B scripts/live_test.py
     ;;
   *)
     echo "usage: scripts/smoke.sh --probes | --contracts" >&2
