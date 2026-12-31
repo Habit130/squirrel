@@ -14,7 +14,7 @@ struct RollingCommit {
   }
 
   enum Signal {
-    case ready, refined, idle
+    case ready, refined, inputDrained
   }
 
   struct Destination: Equatable {
@@ -42,8 +42,8 @@ struct RollingCommit {
     pending = nil
   }
 
-  // The current main-loop turn can still deliver edits queued during the
-  // read. Observe its natural end once, without a timer or a polling loop.
+  // Give edits queued during the read a chance to cancel delivery. This
+  // observes the current turn once. It cannot detect a pause in typing.
   static func afterInputDrains(_ action: @escaping @MainActor () -> Void) -> CFRunLoopObserver? {
     let activity = CFRunLoopActivity.beforeWaiting.rawValue
     guard let observer = CFRunLoopObserverCreateWithHandler(nil, activity, false, 0, { _, _ in
@@ -98,16 +98,18 @@ struct RollingCommit {
           request.expected == signal else { return .ignore }
     pending = nil
     guard request.marked == markedRange else { return .ignore }
-    if signal == .idle { return .finish }
-    // For an open spelling (youxian → youxiang), use a fast answer to
-    // prepare the next clause. If that read is fast too, let the current
-    // input turn drain before checking the client and mark one last time.
-    if request.canExtend, let lastLetter, !intervals.isEmpty,
+    if signal == .inputDrained { return .finish }
+    // Cadence selects useful work, never a minimum delay. A fast open
+    // spelling can also prepare the next clause. The last actual read is
+    // decisive even when another letter might arrive in a future turn.
+    if signal == .ready, request.canExtend, let lastLetter, !intervals.isEmpty,
        now - lastLetter.time <= intervals.sorted()[(intervals.count - 1) / 2] {
-      request.expected = signal == .ready ? .refined : .idle
+      request.expected = .refined
       pending = request
-      return signal == .ready ? .refine : .drainInput
+      return .refine
     }
-    return .finish
+    request.expected = .inputDrained
+    pending = request
+    return .drainInput
   }
 }

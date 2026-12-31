@@ -23,7 +23,7 @@ final class SquirrelInputController: IMKInputController {
 
   private var pendingArchiveCommit: PendingArchiveCommit?
   private var rollingCommit = RollingCommit()
-  private var rollingIdleObserver: CFRunLoopObserver?
+  private var rollingDrainObserver: CFRunLoopObserver?
   private var lastModifiers: NSEvent.ModifierFlags = .init()
   private var session: RimeSessionId = 0
   private var schemaId: String = ""
@@ -441,9 +441,9 @@ final class SquirrelInputController: IMKInputController {
 
 extension SquirrelInputController {
   func cancelRollingCommit() {
-    if let observer = rollingIdleObserver {
+    if let observer = rollingDrainObserver {
       CFRunLoopObserverInvalidate(observer)
-      rollingIdleObserver = nil
+      rollingDrainObserver = nil
     }
     rollingCommit.cancel()
   }
@@ -507,9 +507,9 @@ extension SquirrelInputController {
       rimeAPI.set_property(session, "rolling_commit_refine", ticket)
       return
     case .drainInput:
-      rollingIdleObserver = RollingCommit.afterInputDrains { [weak self] in
-        self?.rollingIdleObserver = nil
-        self?.finishRollingCommit(ticket, for: sessionId, received: ProcessInfo.processInfo.systemUptime, signal: .idle)
+      rollingDrainObserver = RollingCommit.afterInputDrains { [weak self] in
+        self?.rollingDrainObserver = nil
+        self?.finishRollingCommit(ticket, for: sessionId, received: received, signal: .inputDrained)
       }
       return
     case .finish:

@@ -48,7 +48,10 @@ enum RollingCommitProbe {
     for other in [moved, recreated, changed, switched] {
       precondition(resolve("1 3", at: other, markedRange: marked, now: 1) == .ignore)
     }
-    precondition(resolve("1 3", at: source, markedRange: marked, now: 1) == .finish)
+    precondition(resolve("1 3", at: source, markedRange: marked, now: 1, signal: .inputDrained) == .ignore,
+                 "an empty queue cannot authorize delivery without a read")
+    precondition(resolve("1 3", at: source, markedRange: marked, now: 1) == .drainInput)
+    precondition(resolve("1 3", at: source, markedRange: marked, now: 1, signal: .inputDrained) == .finish)
     precondition(resolve("1 3", at: source, markedRange: marked, now: 1) == .ignore, "duplicate response")
 
     for invalid in [NSRange(location: NSNotFound, length: 3), NSRange(location: 0, length: NSNotFound),
@@ -82,22 +85,25 @@ enum RollingCommitProbe {
     precondition(result("1 7", 10.85, signal: .refined) == .drainInput)
     letter(10.87) // n
     request("1 8")
-    precondition(result("1 7", 10.88, signal: .idle) == .ignore, "new key before idle")
+    precondition(result("1 7", 10.88, signal: .inputDrained) == .ignore, "new key before delivery")
     precondition(result("1 8", 10.88, signal: .refined) == .ignore, "unsolicited second read")
     precondition(result("1 8", 10.91) == .refine, "previous result preserved cadence")
     letter(10.93) // g
     request("1 9", canExtend: false)
     precondition(result("1 8", 10.95, signal: .refined) == .ignore, "superseded by g")
-    precondition(result("1 9", 10.96) == .finish, "closed spelling")
+    precondition(result("1 9", 10.96) == .drainInput, "closed spelling")
+    precondition(result("1 9", 10.96, signal: .inputDrained) == .finish)
     for instant in [20.0, 20.05, 20.10, 20.15] { letter(instant) }
     request("1 10")
-    precondition(result("1 10", 20.23) == .finish, "natural break after xian")
+    precondition(result("1 10", 20.23) == .drainInput, "a slow read does not ask for refinement")
+    precondition(result("1 10", 20.23, signal: .inputDrained) == .finish)
     precondition(result("1 10", 20.24) == .ignore, "delivered once")
     for instant in [21.0, 21.06, 21.12, 21.18] { letter(instant) }
     request("1 11")
     precondition(result("1 11", 21.22) == .refine)
     precondition(result("1 11", 21.26) == .ignore, "duplicate after the break")
-    precondition(result("1 11", 21.26, signal: .refined) == .finish, "second read after a break")
+    precondition(result("1 11", 21.26, signal: .refined) == .drainInput)
+    precondition(result("1 11", 21.26, signal: .inputDrained) == .finish)
     precondition(result("1 11", 21.27, signal: .refined) == .ignore)
     letter(21.30)
     request("1 12")
@@ -112,15 +118,16 @@ enum RollingCommitProbe {
     precondition(result("1 13", 21.90, signal: .refined) == .ignore)
     letter(30)
     precondition(state.request("1 14", at: recreated, markedRange: marked, canExtend: true, after: state.generation))
-    precondition(resolve("1 14", at: recreated, markedRange: marked, now: 30.01) == .finish, "first key of a new session")
+    precondition(resolve("1 14", at: recreated, markedRange: marked, now: 30.01) == .drainInput)
+    precondition(resolve("1 14", at: recreated, markedRange: marked, now: 30.01, signal: .inputDrained) == .finish)
     for instant in [31.0, 31.1, 31.2] { letter(instant) }
     request("1 15")
     precondition(result("1 15", 31.21) == .refine)
-    precondition(result("1 15", 31.22, signal: .idle) == .ignore)
+    precondition(result("1 15", 31.22, signal: .inputDrained) == .ignore)
     precondition(result("1 15", 31.23, signal: .refined) == .drainInput)
     precondition(result("1 15", 31.24, signal: .refined) == .ignore)
     precondition(resolve("1 15", at: source, markedRange: NSRange(location: 11, length: 3),
-                         now: 31.25, signal: .idle) == .ignore, "moved before idle")
+                         now: 31.25, signal: .inputDrained) == .ignore, "moved before delivery")
     precondition(!state.matches("1 15", at: source))
     letter(31.3)
     request("1 16")
@@ -129,21 +136,31 @@ enum RollingCommitProbe {
     var completions = 0
     let cancelled = RollingCommit.afterInputDrains { preconditionFailure("cancelled observer fired") }
     CFRunLoopObserverInvalidate(cancelled)
+    // Both real reads can beat the normal key interval. Do not add a delay
+    // for a future keystroke after the current turn has been processed.
     let active = RollingCommit.afterInputDrains {
-      precondition(result("1 16", 31.33, signal: .idle) == .finish)
+      precondition(result("1 16", 31.33, signal: .inputDrained) == .finish)
       completions += 1
       CFRunLoopStop(CFRunLoopGetMain())
     }
     precondition(active != nil && completions == 0)
     CFRunLoopRunInMode(.defaultMode, 0.01, false)
     CFRunLoopRunInMode(.defaultMode, 0.01, false)
-    precondition(completions == 1 && result("1 16", 31.34, signal: .idle) == .ignore)
+    precondition(completions == 1 && result("1 16", 31.34, signal: .inputDrained) == .ignore)
     letter(31.4)
     request("1 17")
     precondition(result("1 17", 31.41) == .refine)
     precondition(result("1 17", 31.42, signal: .refined) == .drainInput)
     state.cancel() // Manual selection, dismissal or focus change.
-    precondition(result("1 17", 31.43, signal: .idle) == .ignore)
+    precondition(result("1 17", 31.43, signal: .inputDrained) == .ignore)
+    letter(32)
+    request("1 18", canExtend: false)
+    precondition(result("1 18", 32.01) == .drainInput)
+    letter(32.02)
+    request("1 19", canExtend: false)
+    precondition(result("1 18", 32.03, signal: .inputDrained) == .ignore, "queued edit after one read")
+    precondition(result("1 19", 32.04) == .drainInput)
+    precondition(result("1 19", 32.04, signal: .inputDrained) == .finish)
     print("Rolling commit handoff passed")
   }
 }
