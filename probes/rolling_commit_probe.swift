@@ -27,6 +27,16 @@ enum RollingCommitProbe {
       precondition(ticket(value) == nil)
     }
     precondition(RollingCommit.ticket(in: [49, 32, 50]) == nil, "unterminated buffer")
+    let quiet = RollingCommit.Menu.presentation(offer: "1 22", showList: false, deleting: false)
+    precondition(quiet.hidesChoices && quiet.allows("1 22", visible: false))
+    precondition(!quiet.allows("1 23", visible: true), "a later menu owns a different offer")
+    let editing = RollingCommit.Menu.presentation(offer: nil, showList: false, deleting: true)
+    precondition(editing.hidesChoices && !editing.allows("1 22", visible: true))
+    let manual = RollingCommit.Menu.presentation(offer: nil, showList: false, deleting: false)
+    precondition(!manual.hidesChoices && !manual.allows("1 22", visible: true))
+    let listed = RollingCommit.Menu.presentation(offer: "1 22", showList: true, deleting: false)
+    precondition(!listed.hidesChoices && listed.allows("1 22", visible: true))
+    precondition(!listed.allows("1 22", visible: false) && !listed.allows("1 23", visible: true))
     for format in ["[label]", "[comment]", "[label]. [comment]"] {
       let body = CandidateLine.Body(format: format, textAlpha: 1)
       precondition(!body.displays("我们", inlinePreview: nil))

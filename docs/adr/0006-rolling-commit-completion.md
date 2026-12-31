@@ -34,6 +34,11 @@ to manual correction. Already committed characters belong to the text
 client. Faster inference can increase the number of early commits.
 
 Without a matching read or a suitable client, keep the remaining
-composition editable. Retain the candidate menu for explicit choices.
+composition editable. In a follow-up decision, habit asked to turn off
+candidate display during continuous input. Collapse the list for the
+current rolling offer, keep the spelling editable and allow explicit
+navigation to show the choices. The engine still owns the first page
+and must recheck the exact candidate before sending it. In list mode,
+an invisible candidate still cannot authorize delivery.
 The decision leaves ranking with the plugin and does not enable a
 schema, deploy a reader or change recording.

@@ -11,6 +11,7 @@ final class SquirrelPanel: NSPanel {
   private let view: SquirrelView
   private let back: NSView
   var inputController: SquirrelInputController?
+  var rollingMenu = RollingCommit.Menu.normal
 
   var position: NSRect
   private var screenRect: NSRect = .zero
@@ -181,6 +182,7 @@ final class SquirrelPanel: NSPanel {
   }
 
   func hide(immediately: Bool = false) {
+    rollingMenu = .normal
     firstCandidateBody = nil
     statusTimer?.invalidate()
     statusTimer = nil
@@ -199,6 +201,7 @@ final class SquirrelPanel: NSPanel {
   // swiftlint:disable:next cyclomatic_complexity function_parameter_count
   func update(preedit: String, selRange: NSRange, caretPos: Int, candidates: [String], comments: [String], labels: [String], highlighted index: Int, page: Int, lastPage: Bool, update: Bool) {
     defer { updateCompletionCount += 1 }
+    rollingMenu = .normal
     firstCandidateBody = nil
     if update {
       self.preedit = preedit

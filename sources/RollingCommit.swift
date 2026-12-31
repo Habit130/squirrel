@@ -6,9 +6,35 @@
 import CoreFoundation
 import Foundation
 
-/// One outstanding read for a displayed Rime menu. The plugin owns the word
+/// One outstanding read for a Rime menu. The plugin owns the word
 /// boundaries and candidate. This handoff contains neither text nor a timer.
 struct RollingCommit {
+  // A deliberately collapsed menu still has an engine choice. An absent
+  // window or a transparent theme in normal list mode grants no such consent.
+  enum Menu: Equatable {
+    case normal
+    case listed(String)
+    case collapsed(String?)
+
+    static func presentation(offer: String?, showList: Bool, deleting: Bool) -> Menu {
+      if let offer { return showList ? .listed(offer) : .collapsed(offer) }
+      return deleting && !showList ? .collapsed(nil) : .normal
+    }
+
+    var hidesChoices: Bool {
+      if case .collapsed = self { return true }
+      return false
+    }
+
+    func allows(_ ticket: String, visible: Bool) -> Bool {
+      switch self {
+      case .normal: return false
+      case .listed(let offer): return ticket == offer && visible
+      case .collapsed(let offer): return ticket == offer
+      }
+    }
+  }
+
   enum Decision {
     case ignore, refine, drainInput, finish
   }
