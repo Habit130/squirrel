@@ -9,7 +9,7 @@
 | --- | --- |
 | `Habit130/squirrel`（主仓库） | 全部需求和决策、macOS 前端、打包、产品版本、本机安装 |
 | `Habit130/librime-llm-rerank` | 候选排序算法、选词记录插件、离线评估 |
-| 只留本机 | 选词记录、个人权重、由个人数据训练的模型，以及装着它们的个性化选字运行目录 |
+| 只留本机 | 选词记录、个人权重、由个人数据训练的模型，以及装着权重和模型的个性化选字运行目录 |
 
 两个仓库都是公开的，个人数据和由它得到的参数不进任何一个。算法改动先在插件仓库合并，再由主仓库安装或发布。
 
@@ -36,8 +36,8 @@
 
 ```sh
 scripts/live.py status
-scripts/live.py install <提交> --label 1.1.2-h2 --check   # 只准备和检查，不安装
-scripts/live.py install <提交> --label 1.1.2-h2
+scripts/live.py install <提交> --label 1.1.2-h3 --check   # 只准备和检查，不安装
+scripts/live.py install <提交> --label 1.1.2-h3
 scripts/live.py rollback                                  # 回到上一个版本，再执行一次则换回来
 ```
 
