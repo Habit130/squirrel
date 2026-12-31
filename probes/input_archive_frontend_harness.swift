@@ -313,6 +313,7 @@ enum InputArchiveFrontendHarness {
     checkWindowReturn(first, second, other)
     checkMenuPublication(first)
     checkNestedKeys(first)
+    checkKeysDuringTransfer(first, other)
     checkSwitcher(first, other, delegate)
     checkChordTransfer(first, other)
     first.activateServer(client)
@@ -349,6 +350,49 @@ enum InputArchiveFrontendHarness {
     first.commitComposition(client)
     expect(client.inserts == ["ni", "ni"], "incorrect recursive delivery")
     client.reset()
+  }
+
+  static func checkKeysDuringTransfer(_ first: SquirrelInputController, _ other: RecordingTextClient) {
+    let letter = keyEvent(keyCode: 4, characters: "h", flags: [])
+    let next = keyEvent(keyCode: 0, characters: "a", flags: [])
+    func pending() -> String? { first.compositionFinalizationState(rimeAvailable: true).pendingInput }
+    for action in ["lookup", "insert", "outgoing", "replace", "deactivate", "reopen"] {
+      first.activateServer(client)
+      client.reset()
+      other.reset()
+      type("ni")
+      var nested: Bool?
+      let newKey = { nested = first.handle(next, client: other) }
+      let oldKey = { nested = first.handle(next, client: client) }
+      switch action {
+      case "lookup": other.bundleBarrier = newKey
+      case "insert": client.insertBarrier = newKey
+      case "outgoing": client.bundleBarrier = newKey
+      case "reopen": client.insertBarrier = oldKey
+      default: client.bundleBarrier = oldKey
+      }
+      if action == "deactivate" || action == "reopen" {
+        first.deactivateServer(client)
+        if action == "reopen" {
+          expect(nested == true && pending() == "a", "new input after raw delivery was lost")
+          first.commitComposition(client)
+          expect(client.inserts == ["ni", "a"], "new spelling was not independent")
+        } else {
+          let state = first.compositionFinalizationState(rimeAvailable: true)
+          expect(nested == false && !state.hasClient && pending()?.isEmpty == true && client.inserts == ["ni"],
+                 "a callback edited the spelling during deactivation")
+          expect(NSApp.squirrelAppDelegate.panel?.inputController !== first, "closing window kept its panel")
+        }
+      } else {
+        let consumed = first.handle(letter, client: other)
+        let expected = action == "replace" ? "h" : "ha"
+        expect(consumed && nested == (action != "replace") && pending() == expected, "key order during " + action)
+        first.commitComposition(other)
+        expect(client.inserts == ["ni"] && other.inserts == [expected], "wrong transfer during " + action)
+      }
+    }
+    client.reset()
+    other.reset()
   }
 
   static func checkSwitcher(_ first: SquirrelInputController, _ other: RecordingTextClient,

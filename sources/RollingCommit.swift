@@ -19,18 +19,20 @@ struct CompositionPresentation: Equatable {
   }
 }
 
-/// A bundle lookup can enter another key handler before the first key
-/// reaches Rime. The innermost successful lookup can process both keys
-/// in arrival order. Each IMK call still returns its own engine result.
+/// Finalizing the previous client or looking up the incoming app can
+/// enter another key handler before the first key reaches Rime. Keep the
+/// arrival order and return each IMK call's own engine result.
 /// No event survives the synchronous call that supplied it.
 final class KeyDispatch {
   private final class Entry {
-    let original: CompositionPresentation
+    let client: ObjectIdentifier?
+    let original: CompositionPresentation?
     let perform: () -> Bool
     var destination: CompositionPresentation?
     var result: Bool?
 
-    init(_ target: CompositionPresentation, perform: @escaping () -> Bool) {
+    init(_ client: ObjectIdentifier?, _ target: CompositionPresentation?, perform: @escaping () -> Bool) {
+      self.client = client
       original = target
       self.perform = perform
     }
@@ -38,28 +40,29 @@ final class KeyDispatch {
 
   private var waiting: [Entry] = []
 
-  func cancel() {
-    for entry in waiting { entry.result = false }
-    waiting.removeAll()
+  func cancel(where matches: (ObjectIdentifier?) -> Bool = { _ in true }) {
+    waiting.removeAll { entry in
+      guard matches(entry.client) else { return false }
+      entry.result = false
+      return true
+    }
   }
 
-  func handle(_ original: CompositionPresentation, check: () -> Bool, active: () -> CompositionPresentation?,
-              perform: @escaping () -> Bool) -> Bool {
-    let key = Entry(original, perform: perform)
+  func handle(for client: ObjectIdentifier?, boundTo original: CompositionPresentation?, check: () -> Bool,
+              active: () -> CompositionPresentation?, perform: @escaping () -> Bool) -> Bool {
+    let key = Entry(client, original, perform: perform)
     waiting.append(key)
     let valid = check()
     if let result = key.result { return result }
-    guard valid, let target = active() else {
+    guard valid, let target = active(), target.client == client else {
       waiting.removeAll { $0 === key }
       return false
     }
 
-    // A new app can receive its own first key, but never one left
-    // waiting for a previous client, spelling or binding.
-    let same = original == target || (original.application.isEmpty && original.revision == target.revision &&
-      original.session == target.session && original.client == target.client)
-    for entry in waiting where entry.destination == nil {
-      if entry === key || (same && entry.original == original) { entry.destination = target }
+    // A key addressed to a new client has no binding yet. It cannot
+    // inherit the previous app or cross a later change of client.
+    for entry in waiting where entry.client == client && entry.destination == nil {
+      if entry === key || entry.original == nil || entry.original == target { entry.destination = target }
     }
     while key.result == nil && !waiting.isEmpty {
       // Detach before calling the engine. A marked-text callback may
