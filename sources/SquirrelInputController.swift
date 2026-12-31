@@ -10,7 +10,7 @@ import InputMethodKit
 final class SquirrelInputController: IMKInputController {
   private static let keyRollOver = 50
   private static var unknownAppCnt: UInt = 0
-  private static weak var rollingOwner: SquirrelInputController?
+  private static weak var activeController: SquirrelInputController?
 
   private weak var client: IMKTextInput?
   private let rimeAPI: RimeApi_stdbool = rime_get_api_stdbool().pointee
@@ -22,7 +22,13 @@ final class SquirrelInputController: IMKInputController {
     case unavailable
   }
 
-  private var pendingArchiveCommit: PendingArchiveCommit?
+  // A shortcut cancels a read without producing a new composition.
+  // Invalidate a pending display only on a refresh or a change of target.
+  private var presentationRevision: UInt = 0
+  private var presentation: CompositionPresentation {
+    CompositionPresentation(revision: presentationRevision, session: session,
+                            client: client.map(ObjectIdentifier.init), application: currentApp)
+  }
   private var rollingCommit = RollingCommit()
   private var rollingDrainObserver: CFRunLoopObserver?
   private var lastModifiers: NSEvent.ModifierFlags = .init()
@@ -182,6 +188,7 @@ final class SquirrelInputController: IMKInputController {
 
   override func activateServer(_ sender: Any!) {
     beginRollingEvent()
+    presentationRevision &+= 1
     self.client ?= sender as? IMKTextInput
     applyClientAppOptions()
     var keyboardLayout = NSApp.squirrelAppDelegate.config?.getString("keyboard_layout") ?? ""
@@ -226,7 +233,7 @@ final class SquirrelInputController: IMKInputController {
   }
 
   override func deactivateServer(_ sender: Any!) {
-    if Self.rollingOwner === self { Self.rollingOwner = nil }
+    if Self.activeController === self { Self.activeController = nil }
     hidePalettes()
     // Global finalization observes its terminal outcome before the continuity
     // cut, so the stored terminal keeps the process/segment of the observed
@@ -254,6 +261,7 @@ final class SquirrelInputController: IMKInputController {
   }
 
   func applyCompositionFinalization(_ plan: CompositionFinalizationPlan) {
+    presentationRevision &+= 1
     cancelRollingCommit()
     switch plan.clientAction {
     case .leaveUnchanged:
@@ -283,16 +291,22 @@ final class SquirrelInputController: IMKInputController {
   }
 
   override func hidePalettes() {
+    presentationRevision &+= 1
     cancelRollingCommit()
     hidePalettes(immediately: true)
   }
 
   private func hidePalettes(immediately: Bool) {
-    NSApp.squirrelAppDelegate.panel?.hide(immediately: immediately)
+    // IMK can deactivate the previous controller after the next controller
+    // has already shown a composition in the shared panel.
+    if let panel = NSApp.squirrelAppDelegate.panel, panel.inputController === self || panel.inputController == nil {
+      panel.hide(immediately: immediately)
+    }
     super.hidePalettes()
   }
 
   override func commitComposition(_ sender: Any!) {
+    presentationRevision &+= 1
     cancelRollingCommit()
     self.client ?= sender as? IMKTextInput
     InputArchiveEngine.shared.beginAction("raw_finalization", eventTimestamp: nil)
@@ -445,9 +459,10 @@ extension SquirrelInputController {
   // IMK can activate a second controller before deactivating the first.
   // Even a shortcut that never draws a new panel transfers input focus.
   private func beginRollingEvent() {
-    if Self.rollingOwner !== self {
-      Self.rollingOwner?.cancelRollingCommit()
-      Self.rollingOwner = self
+    if Self.activeController !== self {
+      Self.activeController?.presentationRevision &+= 1
+      Self.activeController?.cancelRollingCommit()
+      Self.activeController = self
     }
     cancelRollingCommit()
   }
@@ -460,7 +475,7 @@ extension SquirrelInputController {
     rollingCommit.cancel()
   }
 
-  private func rollingMenu(for context: RimeContext_stdbool, deleting: Bool) -> RollingCommit.Menu {
+  private func rollingMenu(for context: RimeContext_stdbool, deleting: Bool, offeredBeforeRefresh: Bool) -> RollingCommit.Menu {
     let delegate = NSApp.squirrelAppDelegate
     guard schemaId == "luna_pinyin", let panel = delegate.panel,
           context.menu.num_candidates > 0, context.menu.page_no == 0, context.menu.highlighted_candidate_index == 0,
@@ -469,14 +484,15 @@ extension SquirrelInputController {
           !rimeAPI.get_option(session, "rolling_commit_off"), !rimeAPI.get_option(session, "_hide_candidate"),
           !InputArchiveSignals.secureEventInputEnabled(),
           (delegate.config?.getString(InputArchive.socketConfigKey) ?? "").isEmpty else { return .normal }
+    let editing = deleting && panel.inputController === self && panel.rollingMenu.hidesChoices
     return .presentation(offer: rollingTicket("rolling_commit_offer"),
                          showList: delegate.config?.getBool("style/show_rolling_candidates") == true,
-                         deleting: deleting && panel.inputController === self && panel.rollingMenu.hidesChoices)
+                         keepCollapsed: editing || offeredBeforeRefresh)
   }
 
   private func rollingDestination(for ticket: String) -> RollingCommit.Destination? {
     let delegate = NSApp.squirrelAppDelegate
-    guard Self.rollingOwner === self, delegate.rimeAvailable, session != 0, let client,
+    guard Self.activeController === self, delegate.rimeAvailable, session != 0, let client,
           let panel = delegate.panel, panel.inputController === self,
           !preedit.isEmpty, chordKeyCount == 0,
           panel.rollingMenu.allows(ticket, visible: panel.showsFirstCandidate(inlinePreview: inlineCandidate ? preedit : nil)),
@@ -701,7 +717,9 @@ private extension SquirrelInputController {
     )
     inlinePreedit = presentation.inlinePreedit
     inlineCandidate = presentation.inlineCandidate
-    rimeAPI.set_option(session, "soft_cursor", presentation.softCursor)
+    if rimeAPI.get_option(session, "soft_cursor") != presentation.softCursor {
+      rimeAPI.set_option(session, "soft_cursor", presentation.softCursor)
+    }
   }
 
   func destroySession() {
@@ -749,62 +767,80 @@ private extension SquirrelInputController {
     return handled
   }
 
-  func rimeConsumeCommittedText() {
-    var commitText = RimeCommit.rimeStructInit()
-    if rimeAPI.get_commit(session, &commitText) {
-      if let text = commitText.text {
-        let owned = String(cString: text)
-        if commit(string: owned, immediatelyHide: false) {
-          pendingArchiveCommit = .inserted(owned)
-        } else {
-          // commit(_:) returned before insertText. Do not retain the text or
-          // claim that insertion happened. The chord timer reaches this same
-          // consume path with no client check.
-          pendingArchiveCommit = .unavailable
-        }
-      }
-      _ = rimeAPI.free_commit(&commitText)
+  func refreshStatus() -> (schema: String, offeredBeforeRefresh: Bool) {
+    var status = RimeStatus_stdbool.rimeStructInit()
+    guard rimeAPI.get_status(session, &status) else { return ("", false) }
+    let schema = status.schema_id.map { String(cString: $0) } ?? ""
+    _ = rimeAPI.free_status(&status)
+    guard !schema.isEmpty, schema != schemaId else { return (schema, false) }
+    schemaId = schema
+    if schema != InputArchive.supportedSchema {
+      InputArchiveEngine.shared.noteContinuityCut("source_change")
     }
+    NSApp.squirrelAppDelegate.loadSettings(for: schema)
+    // Changing soft_cursor on the first key can withdraw the offer.
+    // Keep the list collapsed for this update only. Delivery still
+    // requires a live ticket after the change.
+    let offered = rollingTicket("rolling_commit_offer") != nil
+    refreshInlinePresentation()
+    return (schema, offered)
+  }
+}
+
+private extension SquirrelInputController {
+  private func rimeConsumeCommittedText() -> PendingArchiveCommit? {
+    var commitText = RimeCommit.rimeStructInit()
+    guard rimeAPI.get_commit(session, &commitText) else { return nil }
+    let owned = commitText.text.map { String(cString: $0) }
+    _ = rimeAPI.free_commit(&commitText)
+    guard let owned else { return nil }
+    // The chord timer also reaches this path with no client check.
+    guard let client else { return .unavailable }
+    // A client can start another composition inside insertText, even with
+    // exactly the same spelling. Clear only the old marked-text cache.
+    preedit = ""
+    let callStart = InputArchiveClock.now()
+    client.insertText(owned, replacementRange: .empty)
+    InputArchiveEngine.shared.noteCommitCall(start: callStart, end: InputArchiveClock.now())
+    return .inserted(owned)
   }
 
   // Preserve reserved comment marks when librime requests a UI-only refresh.
   func rimeUpdate(clearReservedComments: Bool = true, deleting: Bool = false) {
+    presentationRevision &+= 1
+    let update = presentation
     if clearReservedComments {
       specialCommentIndices = [:]
     }
-    rimeConsumeCommittedText()
-
-    var status = RimeStatus_stdbool.rimeStructInit()
-    var operationSchema = ""
-    if rimeAPI.get_status(session, &status) {
-      if let schemaPointer = status.schema_id {
-        operationSchema = String(cString: schemaPointer)
-      }
-      // swiftlint:disable:next identifier_name
-      if !operationSchema.isEmpty && (schemaId == "" || schemaId != operationSchema) {
-        schemaId = operationSchema
-        if schemaId != InputArchive.supportedSchema {
-          InputArchiveEngine.shared.noteContinuityCut("source_change")
-        }
-        NSApp.squirrelAppDelegate.loadSettings(for: schemaId)
-        refreshInlinePresentation()
-      }
-      _ = rimeAPI.free_status(&status)
+    let priorSchema = schemaId
+    let pendingArchiveCommit = rimeConsumeCommittedText()
+    if case .inserted = pendingArchiveCommit, update == presentation, Self.activeController === self {
+      hidePalettes(immediately: false)
     }
+
+    // Account for the insertion exactly once even if a nested update has
+    // already taken over the panel or destroyed the original session.
+    let current = update == presentation && Self.activeController === self
+    let status = current ? refreshStatus() : (schema: priorSchema, offeredBeforeRefresh: false)
     switch pendingArchiveCommit {
     case .inserted(let text):
-      InputArchiveEngine.shared.recordCommit(text, schema: operationSchema)
+      InputArchiveEngine.shared.recordCommit(text, schema: status.schema)
     case .unavailable:
-      InputArchiveEngine.shared.recordUnavailable(schema: operationSchema)
+      InputArchiveEngine.shared.recordUnavailable(schema: status.schema)
     case nil:
       break
     }
-    pendingArchiveCommit = nil
+    guard update == presentation, Self.activeController === self else { return }
 
     var ctx = RimeContext_stdbool.rimeStructInit()
     if rimeAPI.get_context(session, &ctx) {
-      let generation = rollingCommit.generation
-      let menu = rollingMenu(for: ctx, deleting: deleting)
+      let menu = rollingMenu(for: ctx, deleting: deleting, offeredBeforeRefresh: status.offeredBeforeRefresh)
+      // A client can trigger global cleanup in setMarkedText or attributes.
+      // Route it to this composition before either call.
+      if client != nil, let panel = NSApp.squirrelAppDelegate.panel, panel.inputController !== self {
+        if panel.inputController != nil { panel.hide() }
+        panel.inputController = self
+      }
       let preedit = ctx.composition.preedit.map({ String(cString: $0) }) ?? ""
 
       let start = String.Index(preedit.utf8.index(preedit.utf8.startIndex, offsetBy: Int(ctx.composition.sel_start)), within: preedit) ?? preedit.startIndex
@@ -889,7 +925,7 @@ private extension SquirrelInputController {
       let selRange = NSRange(location: start.utf16Offset(in: preedit), length: preedit.utf16.distance(from: start, to: end))
       let highlightedIndex = Int(ctx.menu.highlighted_candidate_index)
       // setMarkedText can reenter handle() and publish a newer menu.
-      if generation == rollingCommit.generation {
+      if update == presentation {
         showPanel(menu: menu, preedit: inlinePreedit ? "" : preedit, selRange: selRange, caretPos: caretPos.utf16Offset(in: preedit),
                   candidates: candidates, comments: comments, labels: labels, highlighted: highlightedIndex,
                   page: page, lastPage: lastPage)
@@ -899,6 +935,7 @@ private extension SquirrelInputController {
       let ownedComments = comments
       let ownedCaret = caretPos.utf16Offset(in: preedit)
       _ = rimeAPI.free_context(&ctx)
+      guard update == presentation else { return }
       InputArchiveEngine.shared.observe(InputArchiveSnapshot(
         schemaId: schemaId,
         preedit: ownedPreedit,
@@ -934,17 +971,6 @@ private extension SquirrelInputController {
     }
   }
 
-  @discardableResult
-  func commit(string: String, immediatelyHide: Bool = true) -> Bool {
-    guard let client = client else { return false }
-    let callStart = InputArchiveClock.now()
-    client.insertText(string, replacementRange: .empty)
-    InputArchiveEngine.shared.noteCommitCall(start: callStart, end: InputArchiveClock.now())
-    preedit = ""
-    hidePalettes(immediately: immediatelyHide)
-    return true
-  }
-
   func show(preedit: String, selRange: NSRange, caretPos: Int) {
     guard let client = client else { return }
     if self.preedit == preedit && self.caretPos == caretPos && self.selRange == selRange {
@@ -972,20 +998,19 @@ private extension SquirrelInputController {
   func showPanel(menu: RollingCommit.Menu, preedit: String, selRange: NSRange, caretPos: Int, candidates: [String], comments: [String], labels: [String],
                  highlighted: Int, page: Int, lastPage: Bool) {
     guard let client = client else { return }
-    let generation = rollingCommit.generation
+    let update = presentation
     var inputPos = NSRect()
     if !menu.hidesChoices || !preedit.isEmpty {
       client.attributes(forCharacterIndex: 0, lineHeightRectangle: &inputPos)
     }
     // A nested key during the client round-trip owns the new presentation.
-    if generation == rollingCommit.generation, let panel = NSApp.squirrelAppDelegate.panel {
+    if update == presentation, let panel = NSApp.squirrelAppDelegate.panel, panel.inputController === self {
       panel.position = inputPos
-      panel.inputController = self
       panel.update(preedit: preedit, selRange: selRange, caretPos: caretPos,
                    candidates: menu.hidesChoices ? [] : candidates, comments: menu.hidesChoices ? [] : comments,
                    labels: menu.hidesChoices ? [] : labels, highlighted: highlighted, page: page,
-                   lastPage: menu.hidesChoices || lastPage, update: true)
-      if generation == rollingCommit.generation && panel.inputController === self {
+                   lastPage: menu.hidesChoices || lastPage, update: true, collapsed: menu.hidesChoices)
+      if update == presentation && panel.inputController === self {
         panel.rollingMenu = menu
       }
       InputArchiveEngine.shared.markEndpoint("panel_update")

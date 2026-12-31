@@ -199,7 +199,8 @@ final class SquirrelPanel: NSPanel {
   }
 
   // swiftlint:disable:next cyclomatic_complexity function_parameter_count
-  func update(preedit: String, selRange: NSRange, caretPos: Int, candidates: [String], comments: [String], labels: [String], highlighted index: Int, page: Int, lastPage: Bool, update: Bool) {
+  func update(preedit: String, selRange: NSRange, caretPos: Int, candidates: [String], comments: [String], labels: [String],
+              highlighted index: Int, page: Int, lastPage: Bool, update: Bool, collapsed: Bool = false) {
     defer { updateCompletionCount += 1 }
     rollingMenu = .normal
     firstCandidateBody = nil
@@ -216,11 +217,14 @@ final class SquirrelPanel: NSPanel {
     }
     cursorIndex = index
 
-    if !candidates.isEmpty || !preedit.isEmpty {
+    // A collapsed inline composition has no panel text, but it still
+    // supersedes any status notice and its scheduled dismissal.
+    if collapsed || !candidates.isEmpty || !preedit.isEmpty {
       statusMessage = ""
       statusTimer?.invalidate()
       statusTimer = nil
-    } else {
+    }
+    if candidates.isEmpty && preedit.isEmpty {
       if !statusMessage.isEmpty {
         show(status: statusMessage)
         statusMessage = ""
@@ -613,7 +617,8 @@ private extension SquirrelPanel {
     show()
 
     statusTimer?.invalidate()
-    statusTimer = Timer.scheduledTimer(withTimeInterval: SquirrelTheme.showStatusDuration, repeats: false) { _ in
+    statusTimer = Timer.scheduledTimer(withTimeInterval: SquirrelTheme.showStatusDuration, repeats: false) { timer in
+      guard self.statusTimer === timer else { return }
       self.hide()
     }
   }

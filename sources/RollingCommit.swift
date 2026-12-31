@@ -6,6 +6,15 @@
 import CoreFoundation
 import Foundation
 
+/// Identifies the composition being published across text-client callbacks.
+/// Cancelling a read alone leaves this snapshot current.
+struct CompositionPresentation: Equatable {
+  let revision: UInt
+  let session: UInt
+  let client: ObjectIdentifier?
+  let application: String
+}
+
 /// One outstanding read for a Rime menu. The plugin owns the word
 /// boundaries and candidate. This handoff contains neither text nor a timer.
 struct RollingCommit {
@@ -16,9 +25,9 @@ struct RollingCommit {
     case listed(String)
     case collapsed(String?)
 
-    static func presentation(offer: String?, showList: Bool, deleting: Bool) -> Menu {
+    static func presentation(offer: String?, showList: Bool, keepCollapsed: Bool) -> Menu {
       if let offer { return showList ? .listed(offer) : .collapsed(offer) }
-      return deleting && !showList ? .collapsed(nil) : .normal
+      return keepCollapsed && !showList ? .collapsed(nil) : .normal
     }
 
     var hidesChoices: Bool {

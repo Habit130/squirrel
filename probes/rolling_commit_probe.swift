@@ -27,14 +27,16 @@ enum RollingCommitProbe {
       precondition(ticket(value) == nil)
     }
     precondition(RollingCommit.ticket(in: [49, 32, 50]) == nil, "unterminated buffer")
-    let quiet = RollingCommit.Menu.presentation(offer: "1 22", showList: false, deleting: false)
+    let quiet = RollingCommit.Menu.presentation(offer: "1 22", showList: false, keepCollapsed: false)
     precondition(quiet.hidesChoices && quiet.allows("1 22", visible: false))
     precondition(!quiet.allows("1 23", visible: true), "a later menu owns a different offer")
-    let editing = RollingCommit.Menu.presentation(offer: nil, showList: false, deleting: true)
+    let editing = RollingCommit.Menu.presentation(offer: nil, showList: false, keepCollapsed: true)
     precondition(editing.hidesChoices && !editing.allows("1 22", visible: true))
-    let manual = RollingCommit.Menu.presentation(offer: nil, showList: false, deleting: false)
+    let refreshed = RollingCommit.Menu.presentation(offer: nil, showList: true, keepCollapsed: true)
+    precondition(!refreshed.hidesChoices && !refreshed.allows("1 22", visible: true))
+    let manual = RollingCommit.Menu.presentation(offer: nil, showList: false, keepCollapsed: false)
     precondition(!manual.hidesChoices && !manual.allows("1 22", visible: true))
-    let listed = RollingCommit.Menu.presentation(offer: "1 22", showList: true, deleting: false)
+    let listed = RollingCommit.Menu.presentation(offer: "1 22", showList: true, keepCollapsed: false)
     precondition(!listed.hidesChoices && listed.allows("1 22", visible: true))
     precondition(!listed.allows("1 22", visible: false) && !listed.allows("1 23", visible: true))
     for format in ["[label]", "[comment]", "[label]. [comment]"] {
@@ -59,12 +61,21 @@ enum RollingCommitProbe {
     }
 
     var state = RollingCommit()
+    var revision: UInt = 1
+    func display(_ destination: RollingCommit.Destination, _ app: String = "editor") -> CompositionPresentation {
+      CompositionPresentation(revision: revision, session: destination.session, client: destination.client, application: app)
+    }
+    let original = display(source)
     func resolve(_ ticket: String, at target: RollingCommit.Destination, markedRange: NSRange, now: TimeInterval,
                  signal: RollingCommit.Signal = .ready) -> RollingCommit.Decision {
       state.resolve(ticket, at: target, markedRange: markedRange, now: now, signal: signal)
     }
     let interrupted = state.generation
     state.cancel()
+    precondition(original == display(source), "a shortcut leaves an unfinished display current")
+    precondition(original != display(moved) && original != display(recreated) && original != display(source, "chat"))
+    revision &+= 1
+    precondition(original != display(source), "another update supersedes an identical spelling")
     precondition(!state.request("1 1", at: source, markedRange: marked, canExtend: false, after: interrupted), "rendering reentered the controller")
     precondition(state.request("1 2", at: source, markedRange: marked, canExtend: false, after: state.generation))
     state.cancel()
