@@ -15,6 +15,17 @@ struct CompositionPresentation: Equatable {
   let application: String
 }
 
+/// A prefix can be inserted while the engine still owns part of the same
+/// spelling. An excluded suffix stays excluded through the next callback.
+struct CompositionInsertion {
+  let hasRemainder: Bool
+  let excluded: Bool
+
+  func protectsRemainder(eligible: Bool) -> Bool {
+    hasRemainder && (excluded || !eligible)
+  }
+}
+
 /// A synchronous controller entry can receive a late deactivation from a
 /// different client. Finish the outer action before reporting that other
 /// outcome, still on this stack and before returning to IMK.

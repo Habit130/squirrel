@@ -231,12 +231,32 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
   }
 
   func applyGlobalLifecycle(_ operation: GlobalLifecycleOperation) {
+    whileFinalizingSessions { CompositionFinalization.perform(operation, on: self) }
+  }
+
+  private func whileFinalizingSessions(_ body: () -> Void) {
     // insertText can synchronously deliver a new event to any controller.
-    // Do not consume that event in a session the backend is about to drop.
+    // Do not consume it while switching away or closing those sessions.
     let wasFinalizing = finalizingSessions
     finalizingSessions = true
     defer { finalizingSessions = wasFinalizing }
-    CompositionFinalization.perform(operation, on: self)
+    body()
+  }
+
+  func finalizeStrandedComposition(inputSourceID: String? = SquirrelInstaller.currentInputSourceID()) {
+    // Even two switches within Squirrel can return to the original mode
+    // before the read finishes, without IMK ever calling deactivateServer.
+    let controllers = inputControllers.allObjects
+    for controller in controllers { controller.cancelRollingCommit() }
+    guard inputSourceID?.hasPrefix("im.rime.inputmethod.Squirrel") != true else { return }
+    // A TIS switch away on macOS 26 can leave an unfinished composition
+    // behind (#1140). Explicit IMK deactivation has already consumed it.
+    whileFinalizingSessions {
+      let displayed = panel?.inputController
+      for controller in controllers {
+        controller.deactivateServer(controller === displayed ? controller.client() : nil)
+      }
+    }
   }
 
 }
@@ -365,22 +385,6 @@ private extension SquirrelApplicationDelegate {
     guard let statusItem = statusItem else { return }
     let currentInputSourceID = SquirrelInstaller.currentInputSourceID() ?? ""
     statusItem.isVisible = currentInputSourceID.hasPrefix("im.rime.inputmethod.Squirrel")
-  }
-
-  // macOS 26 does not call deactivateServer when the input source is switched
-  // away by another process via TISSelectInputSource() (e.g. macism, Input
-  // Source Pro): the pending composition is stranded and the candidate panel
-  // is left orphaned on screen (#1140). The input-source-changed notification
-  // is still delivered, so finalize the composition here as a fallback.
-  // Switching via the menu bar calls deactivateServer first, making this a
-  // no-op.
-  func finalizeStrandedComposition() {
-    let currentInputSourceID = SquirrelInstaller.currentInputSourceID() ?? ""
-    guard !currentInputSourceID.hasPrefix("im.rime.inputmethod.Squirrel") else { return }
-    let displayed = panel?.inputController
-    for controller in inputControllers.allObjects {
-      controller.deactivateServer(controller === displayed ? controller.client() : nil)
-    }
   }
 
   func applyStatusIcon(asciiMode: Bool, schemaLabel: String?) {

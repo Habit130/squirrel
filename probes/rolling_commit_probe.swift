@@ -23,6 +23,14 @@ enum RollingCommitProbe {
     action.drain()
     action.drain()
     precondition(delivered == [1, 2, 3])
+    for eligible in [false, true] {
+      for excluded in [false, true] {
+        let done = CompositionInsertion(hasRemainder: false, excluded: excluded)
+        let partial = CompositionInsertion(hasRemainder: true, excluded: excluded)
+        precondition(!done.protectsRemainder(eligible: eligible))
+        precondition(partial.protectsRemainder(eligible: eligible) == (excluded || !eligible))
+      }
+    }
     let source = RollingCommit.Destination(session: 1, client: ObjectIdentifier(first), markedLength: 3, inputSource: "A")
     let moved = RollingCommit.Destination(session: 1, client: ObjectIdentifier(second), markedLength: 3, inputSource: "A")
     let recreated = RollingCommit.Destination(session: 2, client: ObjectIdentifier(first), markedLength: 3, inputSource: "A")

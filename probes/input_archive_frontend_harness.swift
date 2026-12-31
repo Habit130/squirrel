@@ -17,6 +17,8 @@ final class RecordingTextClient: NSObject, IMKTextInput {
   /// Isolated timing harness only: runs at the marked-text call boundary so the
   /// checker can prove that no completed sample exists before that call returns.
   var markedTextBarrier: (() -> Void)?
+  var insertBarrier: (() -> Void)?
+  var bundleBarrier: (() -> Void)?
 
   func reset() {
     inserts = []
@@ -28,6 +30,10 @@ final class RecordingTextClient: NSObject, IMKTextInput {
   func insertText(_ string: Any!, replacementRange: NSRange) {
     inserts.append(text(from: string))
     insertTicks.append(InputArchiveClock.now())
+    if let barrier = insertBarrier {
+      insertBarrier = nil
+      barrier()
+    }
   }
 
   func setMarkedText(_ string: Any!, selectionRange: NSRange, replacementRange: NSRange) {
@@ -55,7 +61,13 @@ final class RecordingTextClient: NSObject, IMKTextInput {
 
   func validAttributesForMarkedText() -> [Any]! { [] }
   func overrideKeyboard(withKeyboardNamed keyboard: String!) {}
-  func bundleIdentifier() -> String! { bundle }
+  func bundleIdentifier() -> String! {
+    if let barrier = bundleBarrier {
+      bundleBarrier = nil
+      barrier()
+    }
+    return bundle
+  }
   func length() -> Int { 0 }
   func characterIndex(for point: NSPoint, tracking mappingMode: IMKLocationToOffsetMappingMode, inMarkedRange: UnsafeMutablePointer<ObjCBool>?) -> Int {
     NSNotFound
@@ -157,6 +169,11 @@ enum InputArchiveFrontendHarness {
       emit(arguments["report"])
       exit(failures.isEmpty ? 0 : 1)
     }
+    if scenario == "composition-callbacks" {
+      runCompositionCallbacks()
+      emit(arguments["report"])
+      exit(failures.isEmpty ? 0 : 1)
+    }
     if !bootstrap() {
       emit(arguments["report"])
       return
@@ -228,6 +245,62 @@ enum InputArchiveFrontendHarness {
     expect(FileManager.default.currentDirectoryPath == cwdAtStart, "working directory changed")
     emit(arguments["report"])
     exit(failures.isEmpty ? 0 : 1)
+  }
+
+  // No collector, global notification observers, real input-source change or
+  // input into an application. The runner creates a disposable dictionary.
+  static func runCompositionCallbacks() {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.prohibited)
+    let delegate = SquirrelApplicationDelegate()
+    app.delegate = delegate
+    delegate.panel = SquirrelPanel(position: .zero)
+    delegate.setupRime()
+    // Test dictionary deployment must not post system notifications.
+    delegate.rimeAPI.set_notification_handler(nil, nil)
+    delegate.startRime(fullCheck: true)
+    defer { delegate.applyGlobalLifecycle(.processExit) }
+    guard waitForRimeMaintenance(timeout: 30) else { return fail("test dictionary deployment failed") }
+    delegate.loadSettings()
+    let identifier = "org.rime.composition-probe"
+    let server = IMKServer(name: identifier, bundleIdentifier: identifier)
+    guard let first = SquirrelInputController(server: server, delegate: nil, client: nil),
+          let second = SquirrelInputController(server: server, delegate: nil, client: nil) else {
+      return fail("controller creation failed")
+    }
+    controller = first
+    let other = RecordingTextClient()
+    other.bundle = "org.rime.other"
+    first.activateServer(client)
+    type("ni")
+    let letter = keyEvent(keyCode: 4, characters: "h", flags: [])
+    client.bundleBarrier = { second.activateServer(other) }
+    expect(!first.handle(letter, client: client), "the previous window consumed a key after losing focus")
+    expect(second.handle(letter, client: other), "new window rejected its first key")
+    let marks = client.marked.count + other.marked.count
+    var callbacks = 0
+    func attempt(_ target: SquirrelInputController, _ text: RecordingTextClient) {
+      callbacks += 1
+      if callbacks == 1 { delegate.finalizeStrandedComposition(inputSourceID: "com.apple.keylayout.ABC") }
+      target.activateServer(text)
+      expect(!target.handle(letter, client: text), "nested key consumed after switching away")
+    }
+    client.insertBarrier = { attempt(second, other) }
+    other.insertBarrier = { attempt(first, client) }
+    delegate.finalizeStrandedComposition(inputSourceID: "im.rime.inputmethod.Squirrel.Hant")
+    expect(client.inserts.isEmpty && other.inserts.isEmpty, "an internal mode switch committed text")
+    delegate.finalizeStrandedComposition(inputSourceID: "com.apple.keylayout.ABC")
+    expect(callbacks == 2 && client.inserts == ["ni"] && other.inserts == ["h"], "incorrect raw delivery")
+    expect(marks == client.marked.count + other.marked.count, "a stale mark was published")
+    for target in [first, second] {
+      let state = target.compositionFinalizationState(rimeAvailable: true)
+      expect(state.pendingInput?.isEmpty != false, "a composition was stranded")
+    }
+    first.activateServer(client)
+    type("ni")
+    client.insertBarrier = { first.commitComposition(client) }
+    first.commitComposition(client)
+    expect(client.inserts == ["ni", "ni"], "reentrant finalization duplicated or lost input")
   }
 
   static func bootstrap() -> Bool {

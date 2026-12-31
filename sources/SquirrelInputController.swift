@@ -24,7 +24,7 @@ final class SquirrelInputController: IMKInputController {
   // Invalidate a pending display only on a refresh or a change of target.
   private var presentationRevision: UInt = 0
   private var paletteRevision: UInt = 0
-  private var insertingObservedText = false
+  private var insertion: CompositionInsertion?
   private var parkedObservation: ObservationOwner?
   private var presentation: CompositionPresentation {
     CompositionPresentation(revision: presentationRevision, session: session,
@@ -427,11 +427,10 @@ extension SquirrelInputController {
   }
 
   func publishArchiveMetadata() {
-    // A key received during insertText starts another composition before
-    // the previous call has returned. Do not reuse its process identity.
-    if insertingObservedText && ownsObservation {
-      insertingObservedText = false
-      InputArchiveEngine.shared.noteEmptyInputBoundary()
+    // A key received during insertText can start the next composition
+    // or continue a suffix before the previous call has returned.
+    if insertion != nil && ownsObservation {
+      finishInsertion { InputArchiveEngine.shared.noteEmptyInputBoundary() }
     }
     InputArchiveEngine.shared.publishMetadata { key, value in
       guard session != 0 else { return }
@@ -471,7 +470,7 @@ extension SquirrelInputController {
   private func beginRollingEvent() {
     if Self.activeController !== self {
       if let previous = Self.observationController, previous !== self {
-        previous.parkedObservation = previous.insertingObservedText ? nil : ObservationOwner()
+        previous.parkedObservation = previous.insertion == nil ? ObservationOwner() : nil
         InputArchiveEngine.shared.noteEmptyInputBoundary()
         InputArchiveEngine.shared.noteContinuityCut("deactivation")
         // A shortcut in the new window may be the only event before
@@ -718,28 +717,43 @@ private extension SquirrelInputController {
     insert(text, schema: schema, raw: true)
   }
 
+  // A terminal resets the engine's exclusion flag. Carry it across only
+  // a partial insertion, including one interrupted by a nested key.
+  func finishInsertion(confirmed: Bool = true, _ end: () -> Void) {
+    let archive = InputArchiveEngine.shared
+    let protect = insertion?.protectsRemainder(
+      eligible: confirmed && !archive.compositionUnobserved && !archive.measurementSuppressed &&
+        archive.producer.captureEnabled() && !InputArchiveSignals.secureEventInputEnabled()
+    ) == true
+    insertion = nil
+    end()
+    if protect { archive.markCompositionUnobserved() }
+  }
+
   // Use the schema read for this operation and verify ownership across
   // insertText. A reentrant update must never close its successor's process.
   func insert(_ text: String, schema: String, raw: Bool) {
     let archive = InputArchiveEngine.shared
     let target = presentation
     let observing = ownsObservation
+    let eligible = schema == InputArchive.supportedSchema && archive.producer.captureEnabled() &&
+      !archive.measurementSuppressed && !InputArchiveSignals.secureEventInputEnabled()
+    if observing {
+      let remaining = !raw && rimeAPI.get_input(session).map { $0.pointee != 0 } == true
+      insertion = CompositionInsertion(hasRemainder: remaining, excluded: !eligible || archive.compositionUnobserved)
+    }
     preedit = ""
     guard let client else {
-      noteUnavailable(schema: schema)
+      finishInsertion(confirmed: false) { noteUnavailable(schema: schema) }
       return
     }
     let identity = observationIdentity
     let owner = observing ? ObservationOwner() : parkedObservation
     parkedObservation = nil
-    let eligible = schema == InputArchive.supportedSchema && archive.producer.captureEnabled() &&
-      !archive.measurementSuppressed && !InputArchiveSignals.secureEventInputEnabled()
-    insertingObservedText = observing
     let callStart = InputArchiveClock.now()
     client.insertText(text, replacementRange: .empty)
     let returned = InputArchiveClock.now()
-    let current = observing && ownsObservation && insertingObservedText && identity.0 == observationIdentity.0
-    insertingObservedText = false
+    let current = observing && ownsObservation && insertion != nil && identity.0 == observationIdentity.0
     // Hiding the menu changes the presentation revision alone. The
     // insertion still closes the same observation in that case.
     let confirmed = eligible && (!current || identity == observationIdentity) &&
@@ -756,8 +770,9 @@ private extension SquirrelInputController {
       }
     }
     if current {
-      terminal()
+      finishInsertion(confirmed: confirmed, terminal)
     } else {
+      insertion = nil
       if !confirmed { archive.markActionFrame(excluded: true) }
       let replaced = observing && archive.processOpen && identity.0 != observationIdentity.0
       finishInterrupted(owner, replaced: replaced, terminal)
