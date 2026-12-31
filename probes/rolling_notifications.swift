@@ -75,5 +75,24 @@ extension InputArchiveFrontendHarness {
     expect(first.compositionFinalizationState(rimeAvailable: true).pendingInput == "nihao", "lost editable suffix")
     sendKey(49, " ")
     expect(client.inserts == ["你好"], "manual selection after cancellation did not insert once")
+
+    client.bundleBarrier = nil
+    client.reset()
+    let bundle = client.bundle
+    var marks = -1
+    client.insertBarrier = {
+      marks = client.marked.count
+      client.bundle = "org.rime.rebound"
+    }
+    for key in "nihaonihaonihao" {
+      type(String(key))
+      if marks >= 0 { break }
+    }
+    expect(client.inserts == ["你好"] && marks == client.marked.count,
+           "inserted a prefix and marked its suffix in a different app")
+    expect(first.compositionFinalizationState(rimeAvailable: true).pendingInput?.isEmpty == true,
+           "rebound client inherited the suffix")
+    client.insertBarrier = nil
+    client.bundle = bundle
   }
 }

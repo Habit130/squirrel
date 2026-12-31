@@ -45,6 +45,18 @@ def check(work, libraries):
     fixture = runpy.run_path(str(ROOT / "scripts/check-input-archive-frontend.py"))
     shared, user, log = (work / name for name in ("shared", "user", "log"))
     fixture["write_schema"](str(shared), str(user), "")
+    # Both A and B pressed together produce a different spelling. A
+    # missing release can strand B or cause the two clients to share it.
+    chord = shared / "other_schema.schema.yaml"
+    text = chord.read_text().replace("  processors:\n", "  processors:\n    - chord_composer\n")
+    chord.write_text(text + """
+chord_composer:
+  alphabet: ab
+  algebra:
+    - xform/^a$/n/
+    - xform/^b$/h/
+    - xform/^ab$/i/
+""")
     with (shared / "default.yaml").open("a") as defaults:
         defaults.write("ascii_composer:\n  switch_key:\n    Shift_L: noop\n")
     with (user / "squirrel.yaml").open("a") as config:

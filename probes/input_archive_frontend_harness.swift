@@ -310,11 +310,38 @@ enum InputArchiveFrontendHarness {
     checkRawDestination(first, delegate: delegate)
     checkRefreshDuringLookup(first, second, other)
     checkUntrackedFlag(first)
+    checkChordTransfer(first, other)
     first.activateServer(client)
     #if ROLLING_READER_PROBE
     delegate.installRimeNotificationHandler()
     checkRollingNotifications(first)
     #endif
+  }
+
+  static func checkChordTransfer(_ first: SquirrelInputController, _ other: RecordingTextClient) {
+    first.activateServer(client)
+    expect(first.archiveSelectSchema("other_schema"), "missing test chord schema")
+    defer { expect(first.archiveSelectSchema("luna_pinyin"), "could not restore pinyin") }
+    let key = keyEvent(keyCode: 11, characters: "b", flags: [])
+    for action in ["replace", "deactivate", "missing", "rebound"] {
+      client.reset()
+      other.reset()
+      first.activateServer(client)
+      sendKey(0, "a")
+      let bundle = client.bundle
+      if action == "deactivate" { first.deactivateServer(client) }
+      if action == "missing" { first.archiveSetClientForFixture(nil) }
+      if action == "rebound" { client.bundle = "org.rime.changed" }
+      let next = action == "rebound" ? client : other
+      expect(first.handle(key, client: next), "next client lost its chord on " + action)
+      first.commitComposition(next)
+      expect(next.inserts == ["h"], "shared a chord with the previous client on " + action)
+      if next !== client {
+        expect(client.inserts == (action == "missing" ? [] : ["n"]), "old chord misdirected on " + action)
+      }
+      client.bundle = bundle
+    }
+    client.reset()
   }
 
   static func checkUntrackedFlag(_ first: SquirrelInputController) {

@@ -8,6 +8,55 @@
 import Carbon
 import AppKit
 
+/// Keys whose physical releases are unavailable to IMK. A session can
+/// have a pending chord even when the engine's input string is empty.
+final class ChordReleases {
+  typealias Key = (code: UInt32, modifiers: UInt32)
+  private var keys: [Key] = []
+  private var checking = false
+  private var deferred: (() -> Void)?
+  private(set) var timer: Timer?
+  var pending: Bool { !keys.isEmpty }
+
+  // IMK can pump the run loop during a destination lookup. Let that
+  // operation consume the chord first. A still-current timer resumes
+  // on the main queue with the same identity and no additional timeout.
+  func checkingDestination(_ query: () -> String?) -> String? {
+    if checking { return query() }
+    checking = true
+    let bundle = query()
+    checking = false
+    if let deferred {
+      self.deferred = nil
+      DispatchQueue.main.async(execute: deferred)
+    }
+    return bundle
+  }
+
+  func add(_ code: UInt32, modifiers: UInt32, duration: TimeInterval, fire: @escaping (Timer) -> Void) {
+    guard !keys.contains(where: { $0.code == code }) else { return }
+    keys.append((code, modifiers | kReleaseMask.rawValue))
+    timer?.invalidate()
+    timer = Timer.scheduledTimer(withTimeInterval: duration > 0 ? duration : 0.1, repeats: false) { [weak self] timer in
+      if self?.checking == true {
+        self?.deferred = { fire(timer) }
+      } else {
+        fire(timer)
+      }
+    }
+  }
+
+  @discardableResult
+  func take() -> [Key] {
+    timer?.invalidate()
+    timer = nil
+    deferred = nil
+    let releases = keys
+    keys.removeAll()
+    return releases
+  }
+}
+
 struct SquirrelKeycode {
 
   static func keyboardLayout(_ name: String?) -> String? {
