@@ -49,6 +49,7 @@ extension InputArchiveFrontendHarness {
     expect(first.archiveSessionProperty("rolling_commit_finish") == ticket, "wrong completion ticket")
     guard !client.inserts.isEmpty else { return }
 
+    checkRollingHandoff(first, second, other)
     client.reset()
     type("nihao")
     let next = first.archiveSessionProperty("rolling_commit_offer")
@@ -166,5 +167,43 @@ extension InputArchiveFrontendHarness {
       first.commitComposition(client)
       expect(client.inserts == ["你好", pending], "return lost or duplicated the suffix")
     }
+  }
+
+  static func checkRollingHandoff(_ first: SquirrelInputController, _ second: SquirrelInputController,
+                                  _ other: RecordingTextClient) {
+    let incoming = RecordingTextClient()
+    incoming.bundle = "org.rime.incoming"
+    for lookup in [true, false] {
+      for shortcut in [false, true] {
+        other.reset()
+        second.activateServer(other)
+        let letter = keyEvent(keyCode: 45, characters: "n", flags: [])
+        expect(second.handle(letter, client: other), "previous client could not compose")
+        first.activateServer(client)
+        client.reset()
+        type("nihao")
+        let ticket = first.archiveSessionProperty("rolling_commit_offer")
+        expect(!ticket.isEmpty && first.archiveSessionProperty("rolling_commit_project") == ticket,
+               "expected a pending read before reusing the other controller")
+        var entered = false
+        let pump = {
+          entered = true
+          RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+        }
+        if lookup { other.bundleBarrier = pump } else { other.insertBarrier = pump }
+        if shortcut {
+          let command = keyEvent(keyCode: 8, characters: "c", flags: .command)
+          expect(!second.handle(command, client: incoming), "incoming shortcut swallowed")
+        } else {
+          second.activateServer(incoming)
+        }
+        expect(entered && other.inserts == ["n"] && incoming.inserts.isEmpty, "previous client did not finish once")
+        expect(client.inserts.isEmpty && first.archiveSessionProperty("rolling_commit_finish") != ticket,
+               "automatic delivery ran inside the other controller's handoff")
+        first.commitComposition(client)
+        expect(client.inserts == ["nihao"], "cancelled spelling was unavailable for raw delivery")
+      }
+    }
+    first.activateServer(client)
   }
 }

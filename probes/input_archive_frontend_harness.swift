@@ -313,6 +313,7 @@ enum InputArchiveFrontendHarness {
     checkWindowReturn(first, second, other)
     checkMenuPublication(first)
     checkScrollOwnership(first)
+    checkModeWhileLookingUp(first)
     checkNestedKeys(first)
     checkKeysDuringTransfer(first, other)
     checkSwitcher(first, other, delegate)
@@ -322,6 +323,36 @@ enum InputArchiveFrontendHarness {
     delegate.installRimeNotificationHandler()
     checkRollingNotifications(first, second, other)
     #endif
+  }
+
+  static func checkModeWhileLookingUp(_ first: SquirrelInputController) {
+    func request(_ enabled: Bool) {
+      NotificationCenter.default.post(name: .init("SquirrelSetASCIIModeNotification"), object: enabled)
+    }
+    for action in ["page", "key", "latest"] {
+      first.activateServer(client)
+      client.reset()
+      type("ni")
+      if action == "key" {
+        client.bundleBarrier = { type("h") }
+        request(true)
+      } else {
+        sendKey(125, "\u{f701}")
+        client.bundleBarrier = {
+          request(true)
+          if action == "latest" { request(false) }
+        }
+        _ = first.page(up: false)
+      }
+      first.commitComposition(client)
+      expect(client.inserts == [action == "key" ? "nih" : "ni"], "mode setting changed raw input")
+      type("h")
+      let pending = first.compositionFinalizationState(rimeAvailable: true).pendingInput
+      expect(pending == (action == "latest" ? "h" : ""), "lost mode setting during " + action)
+      request(false)
+      clearComposition()
+    }
+    client.reset()
   }
 
   static func checkNestedKeys(_ first: SquirrelInputController) {

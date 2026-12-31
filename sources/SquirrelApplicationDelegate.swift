@@ -484,6 +484,32 @@ extension SquirrelApplicationDelegate: CompositionFinalizationHost {
   }
 }
 
+// IMK event registration and input menu commands. The application
+// delegate owns the corresponding actions and their lifecycle.
+extension SquirrelInputController {
+  override func recognizedEvents(_ sender: Any!) -> Int {
+    return Int(NSEvent.EventTypeMask.Element(arrayLiteral: .keyDown, .flagsChanged).rawValue)
+  }
+
+  override func menu() -> NSMenu! {
+    let menu = NSMenu()
+    let deploy = menu.addItem(withTitle: NSLocalizedString("Deploy", comment: "Menu item"), action: #selector(deploy), keyEquivalent: "`")
+    deploy.keyEquivalentModifierMask = [.control, .option]
+    menu.addItem(withTitle: NSLocalizedString("Sync user data", comment: "Menu item"), action: #selector(syncUserData), keyEquivalent: "")
+    menu.addItem(withTitle: NSLocalizedString("Logs...", comment: "Menu item"), action: #selector(openLogFolder), keyEquivalent: "")
+    menu.addItem(withTitle: NSLocalizedString("Settings...", comment: "Menu item"), action: #selector(openRimeFolder), keyEquivalent: "")
+    menu.addItem(withTitle: NSLocalizedString("Rime Wiki...", comment: "Menu item"), action: #selector(openWiki), keyEquivalent: "")
+    for item in menu.items { item.target = self }
+    return menu
+  }
+
+  @objc func deploy() { NSApp.squirrelAppDelegate.deploy() }
+  @objc func syncUserData() { NSApp.squirrelAppDelegate.syncUserData() }
+  @objc func openLogFolder() { NSApp.squirrelAppDelegate.openLogFolder() }
+  @objc func openRimeFolder() { NSApp.squirrelAppDelegate.openRimeFolder() }
+  @objc func openWiki() { NSApp.squirrelAppDelegate.openWiki() }
+}
+
 extension NSApplication {
   var squirrelAppDelegate: SquirrelApplicationDelegate {
     self.delegate as! SquirrelApplicationDelegate
