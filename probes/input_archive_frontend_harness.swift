@@ -307,11 +307,55 @@ enum InputArchiveFrontendHarness {
     first.commitComposition(client)
     expect(client.inserts == ["ni", "ni"], "reentrant finalization duplicated or lost input")
     checkClientReplacement(first, delegate: delegate)
+    checkRawDestination(first, delegate: delegate)
     first.activateServer(client)
     #if ROLLING_READER_PROBE
     delegate.installRimeNotificationHandler()
     checkRollingNotifications(first)
     #endif
+  }
+
+  static func checkRawDestination(_ first: SquirrelInputController, delegate: SquirrelApplicationDelegate) {
+    let original = client.bundle
+    let other = RecordingTextClient()
+    for action in ["deactivate", "commit", "replace", "switch"] {
+      client.reset()
+      client.bundle = original
+      first.activateServer(client)
+      type("ni")
+      client.bundle = "org.rime.rebound"
+      switch action {
+      case "deactivate": first.deactivateServer(client)
+      case "commit": first.commitComposition(client)
+      case "replace": first.activateServer(other)
+      default: delegate.finalizeStrandedComposition(inputSourceID: "com.apple.keylayout.ABC")
+      }
+      expect(client.inserts.isEmpty && other.inserts.isEmpty, "old proxy received raw text on " + action)
+      expect(first.compositionFinalizationState(rimeAvailable: true).pendingInput?.isEmpty == true,
+             "old spelling survived " + action)
+    }
+    client.bundle = original
+    first.activateServer(client)
+    client.reset()
+    type("nihao")
+    first.archiveSetClientForFixture(nil)
+    expect(first.handle(keyEvent(keyCode: 49, characters: " ", flags: []), client: nil),
+           "missing client leaked the confirmation key")
+    expect(client.inserts.isEmpty && first.compositionFinalizationState(rimeAvailable: true).pendingInput?.isEmpty == true,
+           "missing client did not finish cleanly")
+    first.activateServer(client)
+    type("ni")
+    client.bundleBarrier = {
+      first.commitComposition(client)
+      type("hao")
+    }
+    first.commitComposition(client)
+    expect(client.inserts == ["ni"] && first.compositionFinalizationState(rimeAvailable: true).pendingInput == "hao",
+           "a reentrant destination check overwrote the new composition")
+    client.bundleBarrier = nil
+    first.commitComposition(client)
+    expect(client.inserts == ["ni", "hao"], "raw text was not delivered once per spelling")
+    client.reset()
   }
 
   // IMK may reuse a controller without first deactivating the old client.

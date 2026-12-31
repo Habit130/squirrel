@@ -12,7 +12,43 @@ protocol DataSizeable {
   var data_size: Int32 { get set }
 }
 
+struct RimePreedit {
+  let text: String
+  let selection: NSRange
+  let caret: Int
+}
+
 extension RimeContext_stdbool: DataSizeable {
+  // librime stores UTF-8 offsets, whereas both IMK and the panel use UTF-16.
+  // Copy the spelling even in preview mode: a reentrant palette dismissal
+  // may leave it as the only editable representation of the suffix.
+  func copiedPreedit(inline: Bool, candidate: Bool) -> (raw: RimePreedit, marked: RimePreedit) {
+    let spelling = composition.preedit.map { String(cString: $0) } ?? ""
+    func position(_ offset: Int32) -> String.Index {
+      guard offset >= 0, let index = spelling.utf8.index(spelling.utf8.startIndex, offsetBy: Int(offset),
+                                                        limitedBy: spelling.utf8.endIndex) else { return spelling.startIndex }
+      return String.Index(index, within: spelling) ?? spelling.startIndex
+    }
+    let start = position(composition.sel_start)
+    let end = max(start, position(composition.sel_end))
+    let caret = position(composition.cursor_pos)
+    let raw = RimePreedit(text: spelling, selection: NSRange(start..<end, in: spelling), caret: caret.utf16Offset(in: spelling))
+    guard candidate else {
+      // A full-width space keeps the baseline stable without echoing the raw spelling in iTerm2.
+      let placeholder = RimePreedit(text: spelling.isEmpty ? "" : "　", selection: NSRange(location: 0, length: 0), caret: 0)
+      return (raw, inline ? raw : placeholder)
+    }
+    var preview = commit_text_preview.map { String(cString: $0) } ?? ""
+    let previewEnd = preview.utf16.count
+    // Inline previews omit any untranslated spelling after the caret.
+    if inline && caret >= end && caret < spelling.endIndex { preview += spelling[caret...] }
+    // The prompt preceding the selection is shared by the two strings.
+    let prompt = preview.utf8.starts(with: spelling[..<start].utf8) ? raw.selection.location : 0
+    let selection = NSRange(location: prompt, length: preview.utf16.count - prompt)
+    let marked = RimePreedit(text: preview, selection: selection, caret: raw.caret <= prompt ? raw.caret : previewEnd)
+    return (raw, marked)
+  }
+
   // Copy all C strings before releasing the context and calling back into IMK.
   func copiedMenu() -> (candidates: [String], comments: [String], labels: [String]) {
     var candidates = [String]()

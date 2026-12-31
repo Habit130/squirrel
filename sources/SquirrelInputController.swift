@@ -383,11 +383,7 @@ extension SquirrelInputController {
   }
 
   func publishArchiveMetadata() {
-    // A key received during insertText can start the next composition
-    // or continue a suffix before the previous call has returned.
-    if insertion != nil && ownsObservation {
-      finishInsertion { InputArchiveEngine.shared.noteEmptyInputBoundary() }
-    }
+    separateInsertion()
     InputArchiveEngine.shared.publishMetadata { key, value in
       guard session != 0 else { return }
       key.withCString { keyPointer in
@@ -450,7 +446,7 @@ extension SquirrelInputController {
       guard active === Self.activeController, presentation.client == old.client, currentApp == old.application else { return false }
     }
     if ownsObservation {
-      if insertion != nil { finishInsertion { InputArchiveEngine.shared.noteEmptyInputBoundary() } }
+      separateInsertion()
       InputArchiveEngine.shared.noteContinuityCut("retarget")
     }
     client = incoming
@@ -577,9 +573,14 @@ extension SquirrelInputController {
     guard session == sessionId, rollingCommit.awaits(ticket, for: sessionId) else { return }
     let destination = rollingDestination(for: ticket)
     guard rollingCommit.validate(ticket, for: sessionId, at: destination), let destination, let client else { return }
+    let display = presentation
     let bundle = client.bundleIdentifier()
-    let target = AppRetarget.resolveApp(bundleIdentifier: bundle, currentApp: currentApp, nextUnknownIndex: Self.unknownAppCnt)
-    let current = target.appChanged ? nil : rollingDestination(for: ticket)
+    guard rollingCommit.awaits(ticket, for: sessionId) else { return }
+    if display == presentation && resolvedApp(bundle).appChanged {
+      discardUnavailable(schema: currentOperationSchema())
+      return
+    }
+    let current = display == presentation ? rollingDestination(for: ticket) : nil
     guard rollingCommit.validate(ticket, for: sessionId, at: current) else { return }
     // Make the mark the last client query. Even looking up the application
     // can synchronously move a selection without changing its length.
@@ -702,6 +703,7 @@ private extension SquirrelInputController {
   }
 
   func noteUnavailable(schema: String) {
+    separateInsertion()
     if ownsObservation {
       InputArchiveEngine.shared.recordUnavailable(schema: schema)
     } else {
@@ -718,11 +720,43 @@ private extension SquirrelInputController {
   }
 
   func commitRawFinalization(_ text: String, schema: String) {
+    separateInsertion()
+    if let client {
+      // The same proxy may now address another app. A previous key's
+      // check cannot authorize this delivery. Looking up the app can
+      // itself close this spelling, start another or tear down Rime.
+      let target = presentation
+      let bundle = client.bundleIdentifier()
+      guard target == presentation, NSApp.squirrelAppDelegate.rimeAvailable,
+            rimeAPI.find_session(session), let input = rimeAPI.get_input(session),
+            String(cString: input) == text else { return }
+      if resolvedApp(bundle).appChanged {
+        discardUnavailable(schema: schema)
+        return
+      }
+    }
     // The pending spelling has been copied. Consume it before insertText
     // can recursively finalize it or start the client's next composition.
     rimeAPI.clear_composition(session)
     hidePalettes()
     insert(text, schema: schema, raw: true)
+  }
+
+  func discardUnavailable(schema: String) {
+    cancelRollingCommit()
+    clearChord()
+    rimeAPI.clear_composition(session)
+    retirePresentation()
+    noteUnavailable(schema: schema)
+  }
+
+  // Any operation that can publish or finish a suffix inside insertText
+  // must first detach the prefix. Its call owns the previous identifiers
+  // until it returns. Only exclusion follows the suffix into its process.
+  func separateInsertion() {
+    if insertion != nil && ownsObservation {
+      finishInsertion { InputArchiveEngine.shared.noteEmptyInputBoundary() }
+    }
   }
 
   // A terminal resets the engine's exclusion flag. Carry it across only
@@ -861,16 +895,19 @@ private extension SquirrelInputController {
       target == presentation && (session == 0 || rimeAPI.find_session(session))
   }
 
+  func resolvedApp(_ bundle: String?) -> ResolvedAppIdentity {
+    AppRetarget.resolveApp(bundleIdentifier: bundle, currentApp: currentApp, nextUnknownIndex: Self.unknownAppCnt)
+  }
+
   func applyClientAppOptions() -> Bool {
     // Query only once on the event path, including session recreation.
     // The remote client may have transferred focus or shut down Rime.
     var target = presentation
-    let incomingBundle = client?.bundleIdentifier()
-    let identity = AppRetarget.resolveApp(
-      bundleIdentifier: incomingBundle,
-      currentApp: currentApp,
-      nextUnknownIndex: Self.unknownAppCnt
-    )
+    // Without a client there was no retarget. Let the engine consume
+    // the key and report an unavailable insertion in its original segment.
+    guard let client else { return stillActive(target) }
+    let incomingBundle = client.bundleIdentifier()
+    let identity = resolvedApp(incomingBundle)
     // The first key can itself finish activation, including after reuse.
     // The client, session and presentation revision must still match.
     if !identity.appChanged { target.application = identity.name }
@@ -884,9 +921,7 @@ private extension SquirrelInputController {
       // The same proxy can report a different application. It no longer
       // addresses the old app, so never deliver that spelling through it.
       if !currentApp.isEmpty, session != 0, let input = rimeAPI.get_input(session), input.pointee != 0 {
-        clearChord()
-        rimeAPI.clear_composition(session)
-        noteUnavailable(schema: currentOperationSchema())
+        discardUnavailable(schema: currentOperationSchema())
       }
       if !preedit.isEmpty { retirePresentation() }
       InputArchiveEngine.shared.noteContinuityCut("retarget")
@@ -1021,6 +1056,7 @@ private extension SquirrelInputController {
 
   // Preserve reserved comment marks when librime requests a UI-only refresh.
   func rimeUpdate(clearReservedComments: Bool = true, deleting: Bool = false) {
+    separateInsertion()
     presentationRevision &+= 1
     let update = presentation
     let palette = paletteRevision
@@ -1040,27 +1076,20 @@ private extension SquirrelInputController {
     var ctx = RimeContext_stdbool.rimeStructInit()
     if rimeAPI.get_context(session, &ctx) {
       let menu = rollingMenu(for: ctx, deleting: deleting, offeredBeforeRefresh: status.offeredBeforeRefresh)
-      let preedit = ctx.composition.preedit.map({ String(cString: $0) }) ?? ""
-
-      let start = String.Index(preedit.utf8.index(preedit.utf8.startIndex, offsetBy: Int(ctx.composition.sel_start)), within: preedit) ?? preedit.startIndex
-      let end = String.Index(preedit.utf8.index(preedit.utf8.startIndex, offsetBy: Int(ctx.composition.sel_end)), within: preedit) ?? preedit.startIndex
-      let caretPos = String.Index(preedit.utf8.index(preedit.utf8.startIndex, offsetBy: Int(ctx.composition.cursor_pos)), within: preedit) ?? preedit.startIndex
-
-      let preview = inlineCandidate && !menu.hidesChoices ? ctx.commit_text_preview.map { String(cString: $0) } ?? "" : ""
+      let (raw, marked) = ctx.copiedPreedit(inline: inlinePreedit, candidate: inlineCandidate && !menu.hidesChoices)
       let (candidates, comments, labels) = ctx.copiedMenu()
       let page = Int(ctx.menu.page_no)
       let lastPage = ctx.menu.is_last_page
 
-      let selRange = NSRange(location: start.utf16Offset(in: preedit), length: preedit.utf16.distance(from: start, to: end))
       let highlightedIndex = Int(ctx.menu.highlighted_candidate_index)
       _ = rimeAPI.free_context(&ctx)
       // Observe the engine page before a client callback can hide it,
       // replace the composition or finalize Rime. Exclusion of an unseen
       // prefix must survive a later return to ordinary input.
       InputArchiveEngine.shared.observe(InputArchiveSnapshot(
-        schemaId: status.schema, preedit: preedit, candidates: candidates, comments: comments,
+        schemaId: status.schema, preedit: raw.text, candidates: candidates, comments: comments,
         highlighted: highlightedIndex, page: page, lastPage: lastPage,
-        caretUTF16: caretPos.utf16Offset(in: preedit), inputLength: preedit.utf8.count,
+        caretUTF16: raw.caret, inputLength: raw.text.utf8.count,
         application: currentApp, clientPresent: client != nil, operation: ""
       ))
 
@@ -1070,41 +1099,13 @@ private extension SquirrelInputController {
         if panel.inputController != nil { panel.hide() }
         panel.inputController = self
       }
-      // An application may request palette dismissal inside insertText.
-      // A rolling suffix still needs an editable mark, even when the
-      // usual preedit would have been drawn in the dismissed window.
-      if palette != paletteRevision {
-        show(preedit: preedit, selRange: selRange, caretPos: caretPos.utf16Offset(in: preedit))
-      } else if inlineCandidate && !menu.hidesChoices {
-        var candidatePreview = preview
-        let endOfCandidatePreview = candidatePreview.endIndex
-        // An inline preedit can contain untranslated spelling after
-        // the caret. The preview shares the selected prefix but omits
-        // that suffix. With a separate preedit Rime includes the rest.
-        if inlinePreedit && caretPos >= end && caretPos < preedit.endIndex {
-          candidatePreview += preedit[caretPos...]
-        }
-        // preedit can contain additional prompt text before start:
-        // ^(prompt)[selection]$
-        let start = min(start, candidatePreview.endIndex)
-        let caretPos = caretPos <= start ? caretPos : endOfCandidatePreview
-        show(preedit: candidatePreview,
-             selRange: NSRange(location: start.utf16Offset(in: candidatePreview),
-                               length: candidatePreview.utf16.distance(from: start, to: candidatePreview.endIndex)),
-             caretPos: caretPos.utf16Offset(in: candidatePreview))
-      } else {
-        if inlinePreedit {
-          show(preedit: preedit, selRange: selRange, caretPos: caretPos.utf16Offset(in: preedit))
-        } else {
-          // Use a full-width space placeholder to prevent iTerm2 from echoing raw preedit;
-          // half-width placeholders make the Chinese composition baseline unstable.
-          show(preedit: preedit.isEmpty ? "" : "　", selRange: NSRange(location: 0, length: 0), caretPos: 0)
-        }
-      }
+      // A dismissed panel must leave the suffix visible and editable.
+      let display = palette == paletteRevision ? marked : raw
+      show(preedit: display.text, selRange: display.selection, caretPos: display.caret)
 
       // setMarkedText can reenter handle() and publish a newer menu.
       if update == presentation && palette == paletteRevision {
-        showPanel(menu: menu, preedit: inlinePreedit ? "" : preedit, selRange: selRange, caretPos: caretPos.utf16Offset(in: preedit),
+        showPanel(menu: menu, preedit: inlinePreedit ? "" : raw.text, selRange: raw.selection, caretPos: raw.caret,
                   candidates: candidates, comments: comments, labels: labels, highlighted: highlightedIndex,
                   page: page, lastPage: lastPage)
       }
