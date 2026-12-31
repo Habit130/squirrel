@@ -185,7 +185,7 @@ struct RollingCommit {
     // A duplicate can still reveal that the mark moved. Once observed,
     // that change cancels the whole request even if the mark later returns.
     guard request.marked == markedRange else {
-      cancel()
+      pending = nil
       return .ignore
     }
     guard request.expected == signal else { return .ignore }
