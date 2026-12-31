@@ -28,6 +28,7 @@ final class SquirrelPanel: NSPanel {
   private var selRange: NSRange = .empty
   private var caretPos: Int = 0
   private var candidates: [String] = .init()
+  private var firstCandidateBody: CandidateLine.Body?
   // periphery:ignore - isolated harness counts real panel.update returns
   private(set) var updateCompletionCount: UInt64 = 0
   // periphery:ignore - isolated harness reads the last published page state
@@ -95,7 +96,7 @@ final class SquirrelPanel: NSPanel {
   func showsFirstCandidate(inlinePreview: String?) -> Bool {
     guard isVisible, alphaValue > 0, contentView?.isHidden == false,
           page == 0, index == 0, cursorIndex == 0, let first = candidates.first else { return false }
-    return CandidateLine.displays(first, format: view.currentTheme.candidateFormat, inlinePreview: inlinePreview)
+    return firstCandidateBody?.displays(first, inlinePreview: inlinePreview) == true
   }
 
   // swiftlint:disable:next cyclomatic_complexity
@@ -180,6 +181,7 @@ final class SquirrelPanel: NSPanel {
   }
 
   func hide(immediately: Bool = false) {
+    firstCandidateBody = nil
     statusTimer?.invalidate()
     statusTimer = nil
     maxHeight = 0
@@ -197,6 +199,7 @@ final class SquirrelPanel: NSPanel {
   // swiftlint:disable:next cyclomatic_complexity function_parameter_count
   func update(preedit: String, selRange: NSRange, caretPos: Int, candidates: [String], comments: [String], labels: [String], highlighted index: Int, page: Int, lastPage: Bool, update: Bool) {
     defer { updateCompletionCount += 1 }
+    firstCandidateBody = nil
     if update {
       self.preedit = preedit
       self.selRange = selRange
@@ -252,6 +255,10 @@ final class SquirrelPanel: NSPanel {
     var candidateRanges = [NSRange]()
     for i in 0..<candidates.count {
       let attrs = i == index ? theme.highlightedAttrs : theme.attrs
+      if i == 0 {
+        let color = attrs[.foregroundColor] as? NSColor
+        firstCandidateBody = CandidateLine.Body(format: theme.candidateFormat, textAlpha: color?.alphaComponent ?? 0)
+      }
       let labelAttrs = i == index ? theme.labelHighlightedAttrs : theme.labelAttrs
       let commentAttrs = i == index ? theme.commentHighlightedAttrs : theme.commentAttrs
 

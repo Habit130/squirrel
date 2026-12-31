@@ -89,6 +89,21 @@ struct RollingCommit {
     pending?.ticket == ticket && pending?.destination == destination
   }
 
+  func awaits(_ ticket: String, for session: UInt) -> Bool {
+    pending?.ticket == ticket && pending?.destination.session == session
+  }
+
+  // Once this request has observed an invalid target, a duplicate result
+  // cannot revive it. A stale callback must leave a newer request alone.
+  mutating func validate(_ ticket: String, for session: UInt, at destination: Destination?) -> Bool {
+    guard awaits(ticket, for: session) else { return false }
+    guard pending?.destination == destination else {
+      cancel()
+      return false
+    }
+    return true
+  }
+
   // The IMK call that obtains the marked range can reenter the controller.
   // Only a new event interrupts the cadence. Consuming a result between two
   // keystrokes must not make the next key look like a fresh session.

@@ -28,13 +28,19 @@ enum RollingCommitProbe {
     }
     precondition(RollingCommit.ticket(in: [49, 32, 50]) == nil, "unterminated buffer")
     for format in ["[label]", "[comment]", "[label]. [comment]"] {
-      precondition(!CandidateLine.displays("我们", format: format, inlinePreview: nil))
-      precondition(!CandidateLine.displays("我们", format: format, inlinePreview: "women"))
-      precondition(CandidateLine.displays("我们", format: format, inlinePreview: "我们"))
+      let body = CandidateLine.Body(format: format, textAlpha: 1)
+      precondition(!body.displays("我们", inlinePreview: nil))
+      precondition(!body.displays("我们", inlinePreview: "women"))
+      precondition(body.displays("我们", inlinePreview: "我们"))
     }
     for format in ["", "[candidate]", "[label]. [candidate] [comment]"] {
-      precondition(CandidateLine.displays("我们", format: format, inlinePreview: nil))
-      precondition(!CandidateLine.displays("", format: format, inlinePreview: nil))
+      let body = CandidateLine.Body(format: format, textAlpha: 1)
+      precondition(body.displays("我们", inlinePreview: nil))
+      precondition(!body.displays("", inlinePreview: nil))
+      let transparent = CandidateLine.Body(format: format, textAlpha: 0)
+      precondition(!transparent.displays("我们", inlinePreview: nil))
+      precondition(!transparent.displays("我们", inlinePreview: "我"))
+      precondition(transparent.displays("我们", inlinePreview: "我们"))
     }
     for key in UInt32(0)...128 {
       precondition(RollingCommit.canRequest(handled: true, key: key, modifiers: 0) == (97...122).contains(key))
@@ -62,6 +68,15 @@ enum RollingCommitProbe {
     precondition(resolve("1 3", at: source, markedRange: marked, now: 1) == .drainInput)
     precondition(resolve("1 3", at: source, markedRange: marked, now: 1, signal: .inputDrained) == .finish)
     precondition(resolve("1 3", at: source, markedRange: marked, now: 1) == .ignore, "duplicate response")
+
+    for invalid in [nil, moved, recreated, changed, switched] {
+      precondition(state.request("1 21", at: source, markedRange: marked, canExtend: false, after: state.generation))
+      precondition(!state.validate("1 20", for: 1, at: invalid), "stale request")
+      precondition(!state.validate("1 21", for: 2, at: invalid), "foreign session")
+      precondition(state.validate("1 21", for: 1, at: source))
+      precondition(!state.validate("1 21", for: 1, at: invalid))
+      precondition(!state.validate("1 21", for: 1, at: source), "a restored target cannot revive an invalidated ticket")
+    }
 
     for invalid in [NSRange(location: NSNotFound, length: 3), NSRange(location: 0, length: NSNotFound),
                     NSRange(location: 0, length: 0), NSRange(location: 0, length: 2)] {

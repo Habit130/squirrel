@@ -10,6 +10,7 @@ import InputMethodKit
 final class SquirrelInputController: IMKInputController {
   private static let keyRollOver = 50
   private static var unknownAppCnt: UInt = 0
+  private static weak var rollingOwner: SquirrelInputController?
 
   private weak var client: IMKTextInput?
   private let rimeAPI: RimeApi_stdbool = rime_get_api_stdbool().pointee
@@ -40,7 +41,7 @@ final class SquirrelInputController: IMKInputController {
 
   // swiftlint:disable:next cyclomatic_complexity
   override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
-    cancelRollingCommit()
+    beginRollingEvent()
     guard let event = event else { return false }
     InputArchiveEngine.shared.beginAction("key_handler", eventTimestamp: event.timestamp)
     defer { InputArchiveEngine.shared.finishAction() }
@@ -180,7 +181,7 @@ final class SquirrelInputController: IMKInputController {
   }
 
   override func activateServer(_ sender: Any!) {
-    cancelRollingCommit()
+    beginRollingEvent()
     self.client ?= sender as? IMKTextInput
     applyClientAppOptions()
     var keyboardLayout = NSApp.squirrelAppDelegate.config?.getString("keyboard_layout") ?? ""
@@ -225,6 +226,7 @@ final class SquirrelInputController: IMKInputController {
   }
 
   override func deactivateServer(_ sender: Any!) {
+    if Self.rollingOwner === self { Self.rollingOwner = nil }
     hidePalettes()
     // Global finalization observes its terminal outcome before the continuity
     // cut, so the stored terminal keeps the process/segment of the observed
@@ -440,6 +442,16 @@ final class SquirrelInputController: IMKInputController {
 }
 
 extension SquirrelInputController {
+  // IMK can activate a second controller before deactivating the first.
+  // Even a shortcut that never draws a new panel transfers input focus.
+  private func beginRollingEvent() {
+    if Self.rollingOwner !== self {
+      Self.rollingOwner?.cancelRollingCommit()
+      Self.rollingOwner = self
+    }
+    cancelRollingCommit()
+  }
+
   func cancelRollingCommit() {
     if let observer = rollingDrainObserver {
       CFRunLoopObserverInvalidate(observer)
@@ -450,7 +462,7 @@ extension SquirrelInputController {
 
   private var rollingDestination: RollingCommit.Destination? {
     let delegate = NSApp.squirrelAppDelegate
-    guard delegate.rimeAvailable, session != 0, let client,
+    guard Self.rollingOwner === self, delegate.rimeAvailable, session != 0, let client,
           let panel = delegate.panel, panel.inputController === self,
           !preedit.isEmpty, chordKeyCount == 0,
           panel.showsFirstCandidate(inlinePreview: inlineCandidate ? preedit : nil),
@@ -495,12 +507,14 @@ extension SquirrelInputController {
   }
 
   func finishRollingCommit(_ ticket: String, for sessionId: RimeSessionId, received: TimeInterval, signal: RollingCommit.Signal) {
-    guard session == sessionId, let client, let destination = rollingDestination,
-          rollingCommit.matches(ticket, at: destination) else { return }
+    guard session == sessionId, rollingCommit.awaits(ticket, for: sessionId) else { return }
+    let destination = rollingDestination
+    guard rollingCommit.validate(ticket, for: sessionId, at: destination), let destination, let client else { return }
     let marked = client.markedRange()
     let bundle = client.bundleIdentifier()
     let target = AppRetarget.resolveApp(bundleIdentifier: bundle, currentApp: currentApp, nextUnknownIndex: Self.unknownAppCnt)
-    guard !target.appChanged, rollingDestination == destination else { return }
+    let current = target.appChanged ? nil : rollingDestination
+    guard rollingCommit.validate(ticket, for: sessionId, at: current) else { return }
     switch rollingCommit.resolve(ticket, at: destination, markedRange: marked, now: received, signal: signal) {
     case .ignore:
       return
