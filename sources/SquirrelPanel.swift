@@ -92,9 +92,10 @@ final class SquirrelPanel: NSPanel {
     view.currentTheme.inlineCandidate
   }
 
-  var showsFirstCandidate: Bool {
-    isVisible && alphaValue > 0 && contentView?.isHidden == false && page == 0 &&
-      index == 0 && cursorIndex == 0 && !candidates.isEmpty
+  func showsFirstCandidate(inlinePreview: String?) -> Bool {
+    guard isVisible, alphaValue > 0, contentView?.isHidden == false,
+          page == 0, index == 0, cursorIndex == 0, let first = candidates.first else { return false }
+    return CandidateLine.displays(first, format: view.currentTheme.candidateFormat, inlinePreview: inlinePreview)
   }
 
   // swiftlint:disable:next cyclomatic_complexity

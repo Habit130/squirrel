@@ -16,6 +16,12 @@ enum CandidateLine {
     format.isEmpty ? emptyFormatFallback : format
   }
 
+  // The theme has already expanded legacy %@ and %c tokens. Label-only
+  // menus may still show the actual first candidate in the text client.
+  static func displays(_ candidate: String, format: String, inlinePreview: String?) -> Bool {
+    !candidate.isEmpty && (inlinePreview == candidate || resolvedFormat(format).contains("[candidate]"))
+  }
+
   static func ranges(of needle: String, in haystack: String) -> [Range<String.Index>] {
     var result: [Range<String.Index>] = []
     var searchStart = haystack.startIndex

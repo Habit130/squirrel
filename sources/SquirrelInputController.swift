@@ -452,7 +452,8 @@ extension SquirrelInputController {
     let delegate = NSApp.squirrelAppDelegate
     guard delegate.rimeAvailable, session != 0, let client,
           let panel = delegate.panel, panel.inputController === self,
-          panel.showsFirstCandidate, !preedit.isEmpty, chordKeyCount == 0,
+          !preedit.isEmpty, chordKeyCount == 0,
+          panel.showsFirstCandidate(inlinePreview: inlineCandidate ? preedit : nil),
           schemaId == "luna_pinyin",
           !InputArchiveSignals.secureEventInputEnabled(),
           (delegate.config?.getString(InputArchive.socketConfigKey) ?? "").isEmpty,

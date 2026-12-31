@@ -27,6 +27,15 @@ enum RollingCommitProbe {
       precondition(ticket(value) == nil)
     }
     precondition(RollingCommit.ticket(in: [49, 32, 50]) == nil, "unterminated buffer")
+    for format in ["[label]", "[comment]", "[label]. [comment]"] {
+      precondition(!CandidateLine.displays("我们", format: format, inlinePreview: nil))
+      precondition(!CandidateLine.displays("我们", format: format, inlinePreview: "women"))
+      precondition(CandidateLine.displays("我们", format: format, inlinePreview: "我们"))
+    }
+    for format in ["", "[candidate]", "[label]. [candidate] [comment]"] {
+      precondition(CandidateLine.displays("我们", format: format, inlinePreview: nil))
+      precondition(!CandidateLine.displays("", format: format, inlinePreview: nil))
+    }
     for key in UInt32(0)...128 {
       precondition(RollingCommit.canRequest(handled: true, key: key, modifiers: 0) == (97...122).contains(key))
       precondition(!RollingCommit.canRequest(handled: false, key: key, modifiers: 0))
@@ -161,6 +170,18 @@ enum RollingCommitProbe {
     precondition(result("1 18", 32.03, signal: .inputDrained) == .ignore, "queued edit after one read")
     precondition(result("1 19", 32.04) == .drainInput)
     precondition(result("1 19", 32.04, signal: .inputDrained) == .finish)
+    letter(33)
+    request("1 20", canExtend: false)
+    precondition(result("1 20", 33.01) == .drainInput)
+    var edited = false
+    let obsolete = RollingCommit.afterInputDrains { preconditionFailure("delivered over queued edit") }
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue) {
+      CFRunLoopObserverInvalidate(obsolete)
+      state.cancel()
+      edited = true
+    }
+    CFRunLoopRunInMode(.defaultMode, 0.01, false)
+    precondition(edited && result("1 20", 33.02, signal: .inputDrained) == .ignore)
     print("Rolling commit handoff passed")
   }
 }
