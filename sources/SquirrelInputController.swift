@@ -103,9 +103,12 @@ final class SquirrelInputController: IMKInputController {
       handled = processKey(key.code, modifiers: key.modifiers)
       // A pass-through key may redraw the menu without editing the
       // spelling. An actual commit still advances its identity.
-      rimeUpdate(refresh: !handled, deleting: event.keyCode == 51 || event.keyCode == 117)
+      let deleting = event.keyCode == 51 || event.keyCode == 117
+      rimeUpdate(refresh: !handled, deleting: deleting)
       if RollingCommit.canRequest(handled: handled, key: key.code, modifiers: key.modifiers) {
         requestRollingCommit(after: generation, timestamp: event.timestamp)
+      } else if deleting, generation == rollingCommit.generation {
+        rollingCommit.wait.afterPause(rollingCommit.pause) { [weak self] in self?.revealChoices(for: nil) }
       }
 
     default:
@@ -501,7 +504,7 @@ extension SquirrelInputController {
 
   // Typing stopped, and this text may not go by itself. Let the writer see
   // the choices before confirming one. The next letter collapses them again.
-  private func revealChoices(for ticket: String) {
+  private func revealChoices(for ticket: String?) {
     guard Self.activeController === self, !chord.pending, let panel = NSApp.squirrelAppDelegate.panel, panel.inputController === self,
           panel.rollingMenu == .collapsed(ticket), validatesClient(), rollingTicket("rolling_commit_offer") == ticket else { return }
     revealedRevision = compositionRevision

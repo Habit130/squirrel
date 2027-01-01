@@ -33,8 +33,9 @@ Two questions need separate answers, and both must be yes.
   letters, at least 0.4 s and at most 1 s. Without a recent rhythm it waits
   0.6 s. A finished read is still required but is no longer a sign of a stop.
 
-When typing stops and the text may not go, open the candidate list. The next
-letter collapses it again.
+When typing stops and the text may not go, open the candidate list. This
+includes a stop after BackSpace, because an edited spelling is never sent. The
+next letter collapses it again.
 
 ## Consequences
 

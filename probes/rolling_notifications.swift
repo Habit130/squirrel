@@ -50,7 +50,11 @@ extension InputArchiveFrontendHarness {
     expect(client.inserts.isEmpty, "an uncertain word was sent")
     type("n")
     expect(menu().hidesChoices, "the next letter left the choices open")
+    // An edited spelling is never sent, so a stop there opens the choices too.
     sendKey(51, "\u{8}")
+    expect(menu() == .collapsed(nil), "deleting opened the choices at once")
+    spin { !menu().hidesChoices }
+    expect(menu() == .normal && client.inserts.isEmpty, "a stop after deleting did not open the choices")
     sendKey(49, " ")
     expect(client.inserts.count == 1, "manual selection did not insert once")
     // One explicit choice is enough of a record for a word without rivals.
@@ -212,7 +216,8 @@ extension InputArchiveFrontendHarness {
         var entered = false
         let pump = {
           entered = true
-          RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+          // Longer than the pause of a writer without a known rhythm.
+          RunLoop.main.run(until: Date().addingTimeInterval(0.8))
         }
         if lookup { other.bundleBarrier = pump } else { other.insertBarrier = pump }
         if shortcut {
