@@ -38,7 +38,7 @@ final class SquirrelInputController: IMKInputController {
                             client: client.map(ObjectIdentifier.init), application: currentApp)
   }
   private var rollingCommit = RollingCommit()
-  private var rollingDrainObserver: CFRunLoopObserver?
+  private var revealedRevision: UInt? // The spelling at which typing stopped and the choices opened.
   private var lastModifiers: NSEvent.ModifierFlags = .init()
   private var session: RimeSessionId = 0
   private var schemaId: String = ""
@@ -441,13 +441,7 @@ extension SquirrelInputController {
     return true
   }
 
-  func cancelRollingCommit() {
-    if let observer = rollingDrainObserver {
-      CFRunLoopObserverInvalidate(observer)
-      rollingDrainObserver = nil
-    }
-    rollingCommit.cancel()
-  }
+  func cancelRollingCommit() { rollingCommit.cancel() }
 
   private func rollingMenu(for context: RimeContext_stdbool, deleting: Bool, offeredBeforeRefresh: Bool) -> RollingCommit.Menu {
     let delegate = NSApp.squirrelAppDelegate
@@ -460,7 +454,7 @@ extension SquirrelInputController {
           (delegate.config?.getString(InputArchive.socketConfigKey) ?? "").isEmpty else { return .normal }
     let editing = deleting && panel.inputController === self && panel.rollingMenu.hidesChoices
     return .presentation(offer: rollingTicket("rolling_commit_offer"),
-                         showList: delegate.config?.getBool("style/show_rolling_candidates") == true,
+                         showList: revealedRevision == compositionRevision || delegate.config?.getBool("style/show_rolling_candidates") == true,
                          keepCollapsed: editing || offeredBeforeRefresh)
   }
 
@@ -491,22 +485,34 @@ extension SquirrelInputController {
           let ticket = rollingTicket("rolling_commit_offer"),
           let client, let destination = rollingDestination(for: ticket) else { return }
     rollingCommit.letter(at: timestamp)
+    // Count from now, because a generated event can carry any timestamp.
+    rollingCommit.wait.afterPause(rollingCommit.pause) { [weak self, session] in self?.advanceRollingCommit(ticket, for: session, signal: .paused) }
     rimeAPI.set_property(session, "rolling_commit_request", ticket)
     // Round-trip to the text client only for a complete spelling. It can
     // reenter handle(), invalidating the generation before we save the mark.
-    let canExtend = rollingTicket("rolling_commit_open") == ticket
-    guard canExtend || rollingTicket("rolling_commit_check") == ticket else { return }
+    guard rollingTicket("rolling_commit_open") == ticket || rollingTicket("rolling_commit_check") == ticket else { return }
     let marked = client.markedRange()
     guard rollingDestination(for: ticket) == destination,
-          rollingCommit.request(ticket, at: destination, markedRange: marked,
-                                canExtend: canExtend, after: generation) else { return }
+          rollingCommit.request(ticket, at: destination, markedRange: marked, after: generation) else { return }
     // Only start the final read after saving the mark. Even an immediate
     // completion cannot arrive inside the markedRange() call above.
     rimeAPI.set_property(session, "rolling_commit_project", ticket)
   }
 
-  func finishRollingCommit(_ ticket: String, for sessionId: RimeSessionId, received: TimeInterval, signal: RollingCommit.Signal) {
-    guard session == sessionId, rollingCommit.awaits(ticket, for: sessionId) else { return }
+  // Typing stopped, and this text may not go by itself. Let the writer see
+  // the choices before confirming one. The next letter collapses them again.
+  private func revealChoices(for ticket: String) {
+    guard Self.activeController === self, !chord.pending, let panel = NSApp.squirrelAppDelegate.panel, panel.inputController === self,
+          panel.rollingMenu == .collapsed(ticket), validatesClient(), rollingTicket("rolling_commit_offer") == ticket else { return }
+    revealedRevision = compositionRevision
+    rimeUpdate(refresh: true, clearReservedComments: false)
+  }
+
+  func advanceRollingCommit(_ ticket: String, for sessionId: RimeSessionId, signal: RollingCommit.Signal) {
+    guard session == sessionId, rollingCommit.awaits(ticket, for: sessionId) else {
+      if session == sessionId, signal == .paused { revealChoices(for: ticket) }
+      return
+    }
     let destination = rollingDestination(for: ticket)
     guard rollingCommit.validate(ticket, for: sessionId, at: destination), let destination, let client else { return }
     let display = presentation
@@ -527,20 +533,12 @@ extension SquirrelInputController {
     let checked = display == presentation ? rollingDestination(for: ticket) : nil
     guard rollingCommit.validate(ticket, for: sessionId, at: checked),
           signal != .inputDrained || sameApplication() else { return }
-    switch rollingCommit.resolve(ticket, at: destination, markedRange: marked, now: received, signal: signal) {
-    case .ignore:
-      return
-    case .refine:
-      rimeAPI.set_property(session, "rolling_commit_refine", ticket)
-      return
+    switch rollingCommit.resolve(ticket, at: destination, markedRange: marked, signal: signal) {
+    case .ignore: return
+    case .reveal: return revealChoices(for: ticket)
     case .drainInput:
-      rollingDrainObserver = RollingCommit.afterInputDrains { [weak self] in
-        self?.rollingDrainObserver = nil
-        self?.finishRollingCommit(ticket, for: sessionId, received: received, signal: .inputDrained)
-      }
-      return
-    case .finish:
-      break
+      return rollingCommit.wait.afterInputDrains { [weak self] in self?.advanceRollingCommit(ticket, for: sessionId, signal: .inputDrained) }
+    case .finish: break
     }
     // The processor rechecks the exact menu before sending. Consume through
     // the same path as a key, without synthesizing an explicit selection.

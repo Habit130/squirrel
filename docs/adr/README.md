@@ -22,3 +22,4 @@ Each ADR contains:
 - [ADR-0004](0004-personal-experimental-first-use.md) — Personal experimental first-use exception
 - [ADR-0005](0005-personal-lora-live-reranking.md) — Personal LoRA live reranking
 - [ADR-0006](0006-rolling-commit-completion.md) — Finish rolling input on a completed local read
+- [ADR-0007](0007-certain-rolling-commits.md) — Send rolling text only when it is certain and typing has stopped

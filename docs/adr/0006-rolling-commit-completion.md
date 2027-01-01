@@ -1,6 +1,7 @@
 # ADR-0006 — Finish rolling input on a completed local read
 
-**Accepted on 2026-12-31, confirmed by habit.**
+**Accepted on 2026-12-31, confirmed by habit.** The rule for the last word was
+replaced on the same day by [ADR-0007](0007-certain-rolling-commits.md).
 
 ## Context
 

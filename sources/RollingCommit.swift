@@ -144,8 +144,46 @@ final class CompositionAction {
   }
 }
 
+/// The steps between a letter and an automatic delivery that only time can
+/// take. A new event cancels whichever is waiting.
+final class RollingWait {
+  private var pause: DispatchWorkItem?
+  private var observer: CFRunLoopObserver?
+
+  func cancel() {
+    pause?.cancel()
+    pause = nil
+    if let observer { CFRunLoopObserverInvalidate(observer) }
+    observer = nil
+  }
+
+  func afterPause(_ interval: TimeInterval, _ action: @escaping @MainActor () -> Void) {
+    cancel()
+    let item = DispatchWorkItem { [weak self] in
+      self?.pause = nil
+      MainActor.assumeIsolated { action() }
+    }
+    pause = item
+    DispatchQueue.main.asyncAfter(deadline: .now() + interval, execute: item)
+  }
+
+  // Give edits queued during the pause a chance to cancel delivery. This
+  // observes the current turn once. It cannot detect a pause in typing.
+  func afterInputDrains(_ action: @escaping @MainActor () -> Void) {
+    cancel()
+    let activity = CFRunLoopActivity.beforeWaiting.rawValue
+    observer = CFRunLoopObserverCreateWithHandler(nil, activity, false, 0) { [weak self] _, _ in
+      self?.observer = nil
+      MainActor.assumeIsolated { action() }
+    }
+    CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .defaultMode)
+  }
+}
+
 /// One outstanding read for a Rime menu. The plugin owns the word
-/// boundaries and candidate. This handoff contains neither text nor a timer.
+/// boundaries and the candidate, and decides whether the text is certain. Only
+/// the frontend sees the keys, so it decides whether typing has stopped.
+/// This handoff contains no text.
 struct RollingCommit {
   // A deliberately collapsed menu still has an engine choice. An absent
   // window or a transparent theme in normal list mode grants no such consent.
@@ -174,11 +212,11 @@ struct RollingCommit {
   }
 
   enum Decision {
-    case ignore, refine, drainInput, finish
+    case ignore, reveal, drainInput, finish
   }
 
   enum Signal {
-    case ready, refined, inputDrained
+    case ready, paused, inputDrained
   }
 
   struct Destination: Equatable {
@@ -188,13 +226,14 @@ struct RollingCommit {
     let inputSource: String
   }
 
+  let wait = RollingWait()
   private(set) var generation: UInt = 0
   private struct Request {
     let ticket: String
     let destination: Destination
     let marked: NSRange
-    let canExtend: Bool
-    var expected = Signal.ready
+    var answered = false
+    var paused = false
   }
 
   private var pending: Request?
@@ -204,17 +243,15 @@ struct RollingCommit {
   mutating func cancel() {
     generation &+= 1
     pending = nil
+    wait.cancel()
   }
 
-  // Give edits queued during the read a chance to cancel delivery. This
-  // observes the current turn once. It cannot detect a pause in typing.
-  static func afterInputDrains(_ action: @escaping @MainActor () -> Void) -> CFRunLoopObserver? {
-    let activity = CFRunLoopActivity.beforeWaiting.rawValue
-    guard let observer = CFRunLoopObserverCreateWithHandler(nil, activity, false, 0, { _, _ in
-      MainActor.assumeIsolated { action() }
-    }) else { return nil }
-    CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .defaultMode)
-    return observer
+  /// How long after the last letter typing counts as stopped. Text in the client
+  /// cannot be taken back, and the spelling stays visible meanwhile, so leave
+  /// room for a hesitation between two letters at the writer's recent speed.
+  var pause: TimeInterval {
+    guard !intervals.isEmpty else { return 0.6 }
+    return min(max(3 * intervals.sorted()[(intervals.count - 1) / 2], 0.4), 1)
   }
 
   static func canRequest(handled: Bool, key: UInt32, modifiers: UInt32) -> Bool {
@@ -240,12 +277,12 @@ struct RollingCommit {
   }
 
   mutating func request(_ ticket: String, at destination: Destination, markedRange: NSRange,
-                        canExtend: Bool, after event: UInt) -> Bool {
+                        after event: UInt) -> Bool {
     guard event == generation, pending == nil,
           destination.session != 0, destination.markedLength > 0,
           markedRange.location != NSNotFound, markedRange.location >= 0,
           markedRange.length == destination.markedLength else { return false }
-    pending = Request(ticket: ticket, destination: destination, marked: markedRange, canExtend: canExtend)
+    pending = Request(ticket: ticket, destination: destination, marked: markedRange)
     return true
   }
 
@@ -269,10 +306,10 @@ struct RollingCommit {
   }
 
   // The IMK call that obtains the marked range can reenter the controller.
-  // Only a new event interrupts the cadence. Consuming a result between two
-  // keystrokes must not make the next key look like a fresh session.
-  mutating func resolve(_ ticket: String, at destination: Destination, markedRange: NSRange,
-                        now: TimeInterval, signal: Signal) -> Decision {
+  // Delivery needs a finished read and a pause after the last letter. A read can
+  // finish between two letters, so it never stands for the pause. A pause
+  // without a read hands the decision back to the writer.
+  mutating func resolve(_ ticket: String, at destination: Destination, markedRange: NSRange, signal: Signal) -> Decision {
     guard var request = pending, matches(ticket, at: destination) else { return .ignore }
     // A duplicate can still reveal that the mark moved. Once observed,
     // that change cancels the whole request even if the mark later returns.
@@ -280,20 +317,20 @@ struct RollingCommit {
       pending = nil
       return .ignore
     }
-    guard request.expected == signal else { return .ignore }
-    pending = nil
-    if signal == .inputDrained { return .finish }
-    // Cadence selects useful work, never a minimum delay. A fast open
-    // spelling can also prepare the next clause. The last actual read is
-    // decisive even when another letter might arrive in a future turn.
-    if signal == .ready, request.canExtend, let lastLetter, !intervals.isEmpty,
-       now - lastLetter.time <= intervals.sorted()[(intervals.count - 1) / 2] {
-      request.expected = .refined
+    switch signal {
+    case .ready:
+      request.answered = true
       pending = request
-      return .refine
+      return .ignore
+    case .paused:
+      guard !request.paused else { return .ignore }
+      request.paused = true
+      pending = request.answered ? request : nil
+      return request.answered ? .drainInput : .reveal
+    case .inputDrained:
+      guard request.answered && request.paused else { return .ignore }
+      pending = nil
+      return .finish
     }
-    request.expected = .inputDrained
-    pending = request
-    return .drainInput
   }
 }

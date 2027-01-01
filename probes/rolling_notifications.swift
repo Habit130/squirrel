@@ -37,6 +37,27 @@ extension InputArchiveFrontendHarness {
            "a secure input started a read")
     clearComposition()
     secure = false
+    func menu() -> RollingCommit.Menu { NSApp.squirrelAppDelegate.panel?.rollingMenu ?? .normal }
+    // These two characters have no record. A stop opens the choices and sends nothing.
+    client.reset()
+    type("haohao")
+    let unsure = first.archiveSessionProperty("rolling_commit_offer")
+    expect(!unsure.isEmpty && menu() == .collapsed(unsure), "typing did not collapse choices")
+    expect(first.archiveSessionProperty("rolling_commit_project") != unsure, "read for an uncertain word")
+    spin { !menu().hidesChoices || !client.inserts.isEmpty }
+    expect(menu() == .listed(unsure) && NSApp.squirrelAppDelegate.panel?.showsFirstCandidate(inlinePreview: nil) == true,
+           "a stop did not open the choices")
+    expect(client.inserts.isEmpty, "an uncertain word was sent")
+    type("n")
+    expect(menu().hidesChoices, "the next letter left the choices open")
+    sendKey(51, "\u{8}")
+    sendKey(49, " ")
+    expect(client.inserts.count == 1, "manual selection did not insert once")
+    // One explicit choice is enough of a record for a word without rivals.
+    client.reset()
+    type("nihao")
+    sendKey(49, " ")
+    expect(client.inserts == ["你好"], "the word could not be chosen")
     client.reset()
     type("nihao")
     let ticket = first.archiveSessionProperty("rolling_commit_offer")
@@ -44,8 +65,11 @@ extension InputArchiveFrontendHarness {
     expect(NSApp.squirrelAppDelegate.panel?.rollingMenu.hidesChoices == true, "typing did not collapse choices")
     expect(first.archiveSessionProperty("rolling_commit_request") == ticket, "missing frontend request")
     expect(first.archiveSessionProperty("rolling_commit_project") == ticket, "missing read request")
+    // The test reader answers at once. That says nothing about typing.
+    RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+    expect(client.inserts.isEmpty, "a finished read was taken for a stop")
     spin { !client.inserts.isEmpty }
-    expect(client.inserts == ["你好"], "reader completion did not insert once")
+    expect(client.inserts == ["你好"], "a stop did not insert once")
     expect(first.archiveSessionProperty("rolling_commit_finish") == ticket, "wrong completion ticket")
     guard !client.inserts.isEmpty else { return }
 
