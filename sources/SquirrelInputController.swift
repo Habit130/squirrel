@@ -284,6 +284,8 @@ final class SquirrelInputController: IMKInputController {
       if observing { InputArchiveEngine.shared.noteEmptyInputBoundary() }
       parkedObservation = nil
       rimeAPI.clear_composition(session)
+      // This callback may have superseded the empty redraw during Esc or Backspace.
+      if let panel = NSApp.squirrelAppDelegate.panel, panel.inputController === self { panel.hide() }
     }
   }
 

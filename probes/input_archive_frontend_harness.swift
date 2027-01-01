@@ -312,6 +312,7 @@ enum InputArchiveFrontendHarness {
     checkUntrackedFlag(first)
     checkWindowReturn(first, second, other)
     checkMenuPublication(first)
+    checkEmptyFinalization(first)
     checkScrollOwnership(first)
     checkModeWhileLookingUp(first)
     checkNestedKeys(first)
@@ -536,6 +537,30 @@ enum InputArchiveFrontendHarness {
       expect(first.currentOperationSchema() == "luna_pinyin" &&
              first.compositionFinalizationState(rimeAvailable: true).pendingInput == "",
              "switcher left hidden input on " + action)
+    }
+    client.reset()
+  }
+
+  static func checkEmptyFinalization(_ first: SquirrelInputController) {
+    first.activateServer(client)
+    guard let panel = NSApp.squirrelAppDelegate.panel else { return fail("missing panel") }
+    func reveal(_ spelling: String) {
+      type(spelling)
+      sendKey(125, "\u{f701}")
+    }
+    for replace in [false, true] {
+      client.reset()
+      reveal("ni")
+      expect(!panel.fixtureCandidates.isEmpty, "missing page before cancellation")
+      client.markedTextBarrier = {
+        first.commitComposition(client)
+        if replace { reveal("hao") }
+      }
+      clearComposition()
+      expect(client.markedTextBarrier == nil && client.inserts.isEmpty, "empty callback delivered text")
+      expect(panel.fixtureCandidates.isEmpty != replace && panel.contentView?.isHidden == !replace,
+             "empty callback left the wrong page visible")
+      if replace { clearComposition() } else { expect(panel.fixturePreedit.isEmpty, "stale spelling") }
     }
     client.reset()
   }
