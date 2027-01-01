@@ -11,6 +11,7 @@ enum RollingCommitProbe {
   static func main() {
     let first = NSObject()
     let second = NSObject()
+    checkKeyDispatch(ObjectIdentifier(first), ObjectIdentifier(second))
     // Model synchronous IMK callbacks. The outer action can finish its own
     // observation immediately. Neither a late deactivation nor a replaced
     // process can overwrite the owning action before it returns.
@@ -254,5 +255,75 @@ enum RollingCommitProbe {
     CFRunLoopRunInMode(.defaultMode, 0.01, false)
     precondition(edited && result("1 20", 33.02, signal: .inputDrained) == .ignore)
     print("Rolling commit handoff passed")
+  }
+
+  private static func checkKeyDispatch(_ client: ObjectIdentifier, _ other: ObjectIdentifier) {
+    let queue = KeyDispatch()
+    let original = CompositionPresentation(revision: 1, session: 12, client: client, application: "A")
+    var active: CompositionPresentation? = original
+
+    // A synchronous lookup may receive another key before it returns.
+    // Vary the engine's per-key answers independently of arrival order.
+    for length in 1...7 {
+      for mask in 0..<(1 << length) {
+        active = original
+        var order: [Int] = []
+        func enter(_ index: Int) {
+          let consumed = (mask & (1 << index)) != 0
+          let handled = queue.handle(for: client, check: {
+            if index + 1 < length { enter(index + 1) }
+            return true
+          }, active: { active }) {
+            order.append(index)
+            active = CompositionPresentation(revision: UInt(index + 2), session: 12, client: client, application: "A")
+            return consumed
+          }
+          precondition(handled == consumed)
+        }
+        enter(0)
+        precondition(order == Array(0..<length))
+      }
+    }
+
+    // The second key has already been bound. A callback from processing
+    // the first key cannot transfer it to a new destination.
+    for replacement in [nil,
+                        CompositionPresentation(revision: 1, session: 13, client: client, application: "A"),
+                        CompositionPresentation(revision: 1, session: 12, client: client, application: "B"),
+                        CompositionPresentation(revision: 1, session: 12, client: other, application: "A")] {
+      active = original
+      var order: [Int] = []
+      let first = queue.handle(for: client, check: {
+        let second = queue.handle(for: client, check: { true }, active: { active }) {
+          preconditionFailure("a bound key reached another destination")
+        }
+        precondition(!second)
+        return true
+      }, active: { active }) {
+        order.append(1)
+        active = replacement
+        if let replacement {
+          let third = queue.handle(for: replacement.client, check: { true }, active: { active }) {
+            order.append(3)
+            return true
+          }
+          precondition(third)
+        }
+        return true
+      }
+      precondition(first && order == (replacement == nil ? [1] : [1, 3]))
+    }
+
+    active = original
+    for cancelAll in [false, true] {
+      let result = queue.handle(for: client, check: {
+        if cancelAll { queue.cancel() } else { queue.cancel { $0 == other } }
+        return true
+      }, active: { active }) {
+        precondition(!cancelAll)
+        return true
+      }
+      precondition(result != cancelAll)
+    }
   }
 }
