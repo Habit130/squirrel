@@ -31,7 +31,12 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
 
   let rimeAPI: RimeApi_stdbool = rime_get_api_stdbool().pointee
   // librime calls are illegal after finalize until the next initialize.
-  private var rimeAvailable = false
+  private(set) var rimeAvailable = false
+  private var finalizingSessions = false
+  var acceptsInput: Bool { rimeAvailable && !finalizingSessions }
+  // IMK may publish another client's first page before deactivating
+  // the previous one. Panel ownership alone cannot enumerate sessions.
+  let inputControllers = NSHashTable<SquirrelInputController>.weakObjects()
   var config: SquirrelConfig?
   var panel: SquirrelPanel?
   var enableNotifications = false
@@ -109,16 +114,16 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
     }
   }
 
+  func installRimeNotificationHandler() {
+    rimeAPI.set_notification_handler(notificationHandler, Unmanaged.passUnretained(self).toOpaque())
+  }
+
   func setupRime() {
     createDirIfNotExist(path: SquirrelApp.userDir)
     createDirIfNotExist(path: SquirrelApp.logDir)
     // Expose the log directory to librime plugins.
     setenv("RIME_LOG_DIR", SquirrelApp.logDir.path(), 1)
-    // swiftlint:disable identifier_name
-    let notification_handler: @convention(c) (UnsafeMutableRawPointer?, RimeSessionId, UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> Void = notificationHandler
-    let context_object = Unmanaged.passUnretained(self).toOpaque()
-    // swiftlint:enable identifier_name
-    rimeAPI.set_notification_handler(notification_handler, context_object)
+    installRimeNotificationHandler()
 
     var squirrelTraits = RimeTraits.rimeStructInit()
     // Fixture directories are nil in production, so this stays the daily path.
@@ -226,7 +231,32 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
   }
 
   func applyGlobalLifecycle(_ operation: GlobalLifecycleOperation) {
-    CompositionFinalization.perform(operation, on: self)
+    whileFinalizingSessions { CompositionFinalization.perform(operation, on: self) }
+  }
+
+  private func whileFinalizingSessions(_ body: () -> Void) {
+    // insertText can synchronously deliver a new event to any controller.
+    // Do not consume it while switching away or closing those sessions.
+    let wasFinalizing = finalizingSessions
+    finalizingSessions = true
+    defer { finalizingSessions = wasFinalizing }
+    body()
+  }
+
+  func finalizeStrandedComposition(inputSourceID: String? = SquirrelInstaller.currentInputSourceID()) {
+    // Even two switches within Squirrel can return to the original mode
+    // before the read finishes, without IMK ever calling deactivateServer.
+    let controllers = inputControllers.allObjects
+    for controller in controllers { controller.cancelRollingCommit() }
+    guard inputSourceID?.hasPrefix("im.rime.inputmethod.Squirrel") != true else { return }
+    // A TIS switch away on macOS 26 can leave an unfinished composition
+    // behind (#1140). Explicit IMK deactivation has already consumed it.
+    whileFinalizingSessions {
+      for controller in controllers {
+        // IMK's initial client can be stale after controller reuse.
+        controller.deactivateServer(nil)
+      }
+    }
   }
 
 }
@@ -291,6 +321,15 @@ private func notificationHandler(contextObject: UnsafeMutableRawPointer?, sessio
       }
     }
     return
+  } else if messageType == "rolling_commit_ready" || messageType == "rolling_commit_refined", let ticket = messageValue {
+    // Service::Notify holds its lock until this handler returns. Reenter Rime
+    // on the next main queue turn, after any intervening input can cancel.
+    let received = ProcessInfo.processInfo.systemUptime
+    let signal: RollingCommit.Signal = messageType == "rolling_commit_refined" ? .refined : .ready
+    DispatchQueue.main.async { [weak delegate] in
+      delegate?.panel?.inputController?.finishRollingCommit(ticket, for: sessionId, received: received, signal: signal)
+    }
+    return
   } else if messageType == "property", let messageValue = messageValue,
             let eqIndex = messageValue.firstIndex(of: "="), messageValue.first == "_" {
     let key = String(messageValue[..<eqIndex])
@@ -346,21 +385,6 @@ private extension SquirrelApplicationDelegate {
     guard let statusItem = statusItem else { return }
     let currentInputSourceID = SquirrelInstaller.currentInputSourceID() ?? ""
     statusItem.isVisible = currentInputSourceID.hasPrefix("im.rime.inputmethod.Squirrel")
-  }
-
-  // macOS 26 does not call deactivateServer when the input source is switched
-  // away by another process via TISSelectInputSource() (e.g. macism, Input
-  // Source Pro): the pending composition is stranded and the candidate panel
-  // is left orphaned on screen (#1140). The input-source-changed notification
-  // is still delivered, so finalize the composition here as a fallback.
-  // Switching via the menu bar calls deactivateServer first, making this a
-  // no-op.
-  func finalizeStrandedComposition() {
-    let currentInputSourceID = SquirrelInstaller.currentInputSourceID() ?? ""
-    guard !currentInputSourceID.hasPrefix("im.rime.inputmethod.Squirrel") else { return }
-    if let inputController = panel?.inputController {
-      inputController.deactivateServer(inputController.client())
-    }
   }
 
   func applyStatusIcon(asciiMode: Bool, schemaLabel: String?) {
@@ -428,11 +452,16 @@ extension SquirrelApplicationDelegate: CompositionFinalizationHost {
   }
 
   func applyCompositionFinalization(_ plan: CompositionFinalizationPlan) {
-    if let controller = panel?.inputController {
-      controller.applyCompositionFinalization(plan)
-      return
+    let displayed = panel?.inputController
+    let controllers = inputControllers.allObjects
+    displayed?.applyCompositionFinalization(plan)
+    for controller in controllers where controller !== displayed {
+      // Earlier insertions may have reentered deactivation. Plan from
+      // each session's actual remaining spelling immediately before use.
+      let state = controller.compositionFinalizationState(rimeAvailable: rimeAvailable)
+      controller.applyCompositionFinalization(CompositionFinalization.plan(for: state))
     }
-    if plan.hidePanel {
+    if displayed == nil && plan.hidePanel {
       panel?.hide()
     }
   }
@@ -446,13 +475,39 @@ extension SquirrelApplicationDelegate: CompositionFinalizationHost {
       startRime(fullCheck: true)
       loadSettings()
     case .syncUserData:
-      _ = rimeAPI.sync_user_data()
+      if rimeAvailable { _ = rimeAPI.sync_user_data() }
     case .cleanupAllSessions:
-      rimeAPI.cleanup_all_sessions()
+      if rimeAvailable { rimeAPI.cleanup_all_sessions() }
     case .shutdown:
       shutdownRime()
     }
   }
+}
+
+// IMK event registration and input menu commands. The application
+// delegate owns the corresponding actions and their lifecycle.
+extension SquirrelInputController {
+  override func recognizedEvents(_ sender: Any!) -> Int {
+    return Int(NSEvent.EventTypeMask.Element(arrayLiteral: .keyDown, .flagsChanged).rawValue)
+  }
+
+  override func menu() -> NSMenu! {
+    let menu = NSMenu()
+    let deploy = menu.addItem(withTitle: NSLocalizedString("Deploy", comment: "Menu item"), action: #selector(deploy), keyEquivalent: "`")
+    deploy.keyEquivalentModifierMask = [.control, .option]
+    menu.addItem(withTitle: NSLocalizedString("Sync user data", comment: "Menu item"), action: #selector(syncUserData), keyEquivalent: "")
+    menu.addItem(withTitle: NSLocalizedString("Logs...", comment: "Menu item"), action: #selector(openLogFolder), keyEquivalent: "")
+    menu.addItem(withTitle: NSLocalizedString("Settings...", comment: "Menu item"), action: #selector(openRimeFolder), keyEquivalent: "")
+    menu.addItem(withTitle: NSLocalizedString("Rime Wiki...", comment: "Menu item"), action: #selector(openWiki), keyEquivalent: "")
+    for item in menu.items { item.target = self }
+    return menu
+  }
+
+  @objc func deploy() { NSApp.squirrelAppDelegate.deploy() }
+  @objc func syncUserData() { NSApp.squirrelAppDelegate.syncUserData() }
+  @objc func openLogFolder() { NSApp.squirrelAppDelegate.openLogFolder() }
+  @objc func openRimeFolder() { NSApp.squirrelAppDelegate.openRimeFolder() }
+  @objc func openWiki() { NSApp.squirrelAppDelegate.openWiki() }
 }
 
 extension NSApplication {

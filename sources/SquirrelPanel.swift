@@ -7,10 +7,48 @@
 
 import AppKit
 
+enum PanelInteraction {
+  case select(Int)
+  case page(Bool)
+  case moveCaret(Bool)
+
+  var operation: String? {
+    switch self {
+    case .select: return "mouse_selection"
+    case .page: return "paging"
+    case .moveCaret: return nil
+    }
+  }
+
+  func perform(using api: RimeApi_stdbool, session: RimeSessionId) -> Bool {
+    switch self {
+    case .select(let index):
+      return api.select_candidate_on_current_page(session, index)
+    case .page(let previous):
+      return api.change_page(session, previous)
+    case .moveCaret(let forward):
+      let position = api.get_caret_pos(session)
+      guard let input = api.get_input(session) else { return false }
+      if forward {
+        guard position > 0 else { return false }
+        api.set_caret_pos(session, position - 1)
+      } else {
+        guard position < String(cString: input).utf8.count else { return false }
+        api.set_caret_pos(session, position + 1)
+      }
+      return true
+    }
+  }
+}
+
 final class SquirrelPanel: NSPanel {
   private let view: SquirrelView
   private let back: NSView
-  var inputController: SquirrelInputController?
+  var inputController: SquirrelInputController? {
+    didSet { if oldValue !== inputController { resetInteraction() } }
+  }
+  private(set) var rollingMenu = RollingCommit.Menu.normal
+  private(set) var published: CompositionPresentation?
 
   var position: NSRect
   private var screenRect: NSRect = .zero
@@ -28,6 +66,7 @@ final class SquirrelPanel: NSPanel {
   private var selRange: NSRange = .empty
   private var caretPos: Int = 0
   private var candidates: [String] = .init()
+  private var firstCandidateBody: CandidateLine.Body?
   // periphery:ignore - isolated harness counts real panel.update returns
   private(set) var updateCompletionCount: UInt64 = 0
   // periphery:ignore - isolated harness reads the last published page state
@@ -42,11 +81,12 @@ final class SquirrelPanel: NSPanel {
   private var labels: [String] = .init()
   private var index: Int = 0
   private var cursorIndex: Int = 0
+  private var trackingScroll = false
   private var scrollDirection: CGVector = .zero
   private var scrollTime: Date = .distantPast
   private var page: Int = 0
   private var lastPage: Bool = true
-  private var pagingUp: Bool?
+  private var pressed: (candidate: Int?, caret: Int?, pageUp: Bool?)?
 
   init(position: NSRect) {
     self.position = position
@@ -92,35 +132,36 @@ final class SquirrelPanel: NSPanel {
     view.currentTheme.inlineCandidate
   }
 
+  func showsFirstCandidate(inlinePreview: String?) -> Bool {
+    guard isVisible, alphaValue > 0, contentView?.isHidden == false,
+          page == 0, index == 0, cursorIndex == 0, let first = candidates.first else { return false }
+    return firstCandidateBody?.displays(first, inlinePreview: inlinePreview) == true
+  }
+
   // swiftlint:disable:next cyclomatic_complexity
   override func sendEvent(_ event: NSEvent) {
+    // A queued exit or mouse-up can arrive after the menu was dismissed.
+    // Do not redraw the previous page or act on its hit targets.
+    guard published != nil, !ignoresMouseEvents, statusTimer == nil else {
+      super.sendEvent(event)
+      return
+    }
     switch event.type {
     case .leftMouseDown:
-      let (index, _, pagingUp) =  view.click(at: mousePosition())
-      if let pagingUp {
-        self.pagingUp = pagingUp
-      } else {
-        self.pagingUp = nil
-      }
-      if let index, index >= 0 && index < candidates.count {
-        self.index = index
-      }
+      inputController?.cancelRollingCommit()
+      // A press may be cancelled. Keep the engine's highlight for
+      // mouse exit and the next keyboard selection.
+      pressed = view.click(at: mousePosition())
     case .leftMouseUp:
+      let down = pressed
+      pressed = nil
+      guard let down else { break }
       let (index, preeditIndex, pagingUp) = view.click(at: mousePosition())
-
-      if let pagingUp, pagingUp == self.pagingUp {
+      if let pagingUp, pagingUp == down.pageUp {
         _ = inputController?.page(up: pagingUp)
-      } else {
-        self.pagingUp = nil
-      }
-      if let preeditIndex, preeditIndex >= 0 && preeditIndex < preedit.utf16.count {
-        if preeditIndex < caretPos {
-          _ = inputController?.moveCaret(forward: true)
-        } else if preeditIndex > caretPos {
-          _ = inputController?.moveCaret(forward: false)
-        }
-      }
-      if let index, index == self.index && index >= 0 && index < candidates.count {
+      } else if let preeditIndex, preeditIndex == down.caret, (0..<preedit.utf16.count).contains(preeditIndex) {
+        if preeditIndex != caretPos { _ = inputController?.moveCaret(forward: preeditIndex < caretPos) }
+      } else if let index, index == down.candidate, candidates.indices.contains(index) {
         _ = inputController?.selectCandidate(index)
       }
     case .mouseEntered:
@@ -130,23 +171,34 @@ final class SquirrelPanel: NSPanel {
       if cursorIndex != index {
         update(preedit: preedit, selRange: selRange, caretPos: caretPos, candidates: candidates, comments: comments, labels: labels, highlighted: index, page: page, lastPage: lastPage, update: false)
       }
-      pagingUp = nil
+      pressed = nil
     case .mouseMoved:
       let (index, _, _) = view.click(at: mousePosition())
       if let index = index, cursorIndex != index && index >= 0 && index < candidates.count {
+        inputController?.cancelRollingCommit()
         update(preedit: preedit, selRange: selRange, caretPos: caretPos, candidates: candidates, comments: comments, labels: labels, highlighted: index, page: page, lastPage: lastPage, update: false)
       }
     case .scrollWheel:
+      // A trackpad can keep sending deltas after the menu changed.
+      // Only the page that saw the gesture begin may consume them.
+      if event.phase == .began { trackingScroll = true }
+      if event.phase == .cancelled {
+        trackingScroll = false
+        scrollDirection = .zero
+      }
+      guard trackingScroll || (event.phase.isEmpty && event.momentumPhase.isEmpty) else { break }
+      inputController?.cancelRollingCommit()
       if event.phase == .began {
         scrollDirection = .zero
-      } else if event.phase == .ended || (event.phase == .init(rawValue: 0) && event.momentumPhase != .init(rawValue: 0)) {
+      } else if event.phase == .ended || (event.phase.isEmpty && !event.momentumPhase.isEmpty) {
+        trackingScroll = false
         if abs(scrollDirection.dx) > abs(scrollDirection.dy) && abs(scrollDirection.dx) > 10 {
           _ = inputController?.page(up: (scrollDirection.dx < 0) == vertical)
         } else if abs(scrollDirection.dx) < abs(scrollDirection.dy) && abs(scrollDirection.dy) > 10 {
           _ = inputController?.page(up: scrollDirection.dy > 0)
         }
         scrollDirection = .zero
-      } else if event.phase == .init(rawValue: 0) && event.momentumPhase == .init(rawValue: 0) {
+      } else if event.phase.isEmpty && event.momentumPhase.isEmpty {
         if scrollTime.timeIntervalSinceNow < -1 {
           scrollDirection = .zero
         }
@@ -170,7 +222,28 @@ final class SquirrelPanel: NSPanel {
     super.sendEvent(event)
   }
 
+  // A mouse release and partial scroll belong only to the menu on
+  // which they started. Hover redraws preserve that menu.
+  func resetInteraction() {
+    published = nil
+    pressed = nil
+    trackingScroll = false
+    scrollDirection = .zero
+  }
+
+  func publish(_ menu: RollingCommit.Menu, for presentation: CompositionPresentation) {
+    rollingMenu = menu
+    if !ignoresMouseEvents && statusTimer == nil { published = presentation }
+  }
+
   func hide(immediately: Bool = false) {
+    rollingMenu = .normal
+    firstCandidateBody = nil
+    resetInteraction()
+    candidates = []
+    comments = []
+    labels = []
+    preedit = ""
     statusTimer?.invalidate()
     statusTimer = nil
     maxHeight = 0
@@ -186,9 +259,13 @@ final class SquirrelPanel: NSPanel {
   }
 
   // swiftlint:disable:next cyclomatic_complexity function_parameter_count
-  func update(preedit: String, selRange: NSRange, caretPos: Int, candidates: [String], comments: [String], labels: [String], highlighted index: Int, page: Int, lastPage: Bool, update: Bool) {
+  func update(preedit: String, selRange: NSRange, caretPos: Int, candidates: [String], comments: [String], labels: [String],
+              highlighted index: Int, page: Int, lastPage: Bool, update: Bool, collapsed: Bool = false) {
     defer { updateCompletionCount += 1 }
+    rollingMenu = .normal
+    firstCandidateBody = nil
     if update {
+      resetInteraction()
       self.preedit = preedit
       self.selRange = selRange
       self.caretPos = caretPos
@@ -201,11 +278,14 @@ final class SquirrelPanel: NSPanel {
     }
     cursorIndex = index
 
-    if !candidates.isEmpty || !preedit.isEmpty {
+    // A collapsed inline composition has no panel text, but it still
+    // supersedes any status notice and its scheduled dismissal.
+    if collapsed || !candidates.isEmpty || !preedit.isEmpty {
       statusMessage = ""
       statusTimer?.invalidate()
       statusTimer = nil
-    } else {
+    }
+    if candidates.isEmpty && preedit.isEmpty {
       if !statusMessage.isEmpty {
         show(status: statusMessage)
         statusMessage = ""
@@ -243,6 +323,10 @@ final class SquirrelPanel: NSPanel {
     var candidateRanges = [NSRange]()
     for i in 0..<candidates.count {
       let attrs = i == index ? theme.highlightedAttrs : theme.attrs
+      if i == 0 {
+        let color = attrs[.foregroundColor] as? NSColor
+        firstCandidateBody = CandidateLine.Body(format: theme.candidateFormat, textAlpha: color?.alphaComponent ?? 0)
+      }
       let labelAttrs = i == index ? theme.labelHighlightedAttrs : theme.labelAttrs
       let commentAttrs = i == index ? theme.commentHighlightedAttrs : theme.commentAttrs
 
@@ -584,6 +668,7 @@ private extension SquirrelPanel {
   }
 
   func show(status message: String) {
+    resetInteraction()
     let theme = view.currentTheme
     let text = NSMutableAttributedString(string: message, attributes: theme.attrs)
     text.addAttribute(.paragraphStyle, value: theme.paragraphStyle, range: NSRange(location: 0, length: text.length))
@@ -594,7 +679,8 @@ private extension SquirrelPanel {
     show()
 
     statusTimer?.invalidate()
-    statusTimer = Timer.scheduledTimer(withTimeInterval: SquirrelTheme.showStatusDuration, repeats: false) { _ in
+    statusTimer = Timer.scheduledTimer(withTimeInterval: SquirrelTheme.showStatusDuration, repeats: false) { timer in
+      guard self.statusTimer === timer else { return }
       self.hide()
     }
   }

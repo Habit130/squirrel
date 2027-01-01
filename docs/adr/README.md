@@ -21,3 +21,4 @@ Each ADR contains:
 - [ADR-0003](0003-candidate-conditioned-semantic-representation.md) — Candidate-conditioned semantic representation
 - [ADR-0004](0004-personal-experimental-first-use.md) — Personal experimental first-use exception
 - [ADR-0005](0005-personal-lora-live-reranking.md) — Personal LoRA live reranking
+- [ADR-0006](0006-rolling-commit-completion.md) — Finish rolling input on a completed local read

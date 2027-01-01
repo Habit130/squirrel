@@ -16,6 +16,20 @@ enum CandidateLine {
     format.isEmpty ? emptyFormatFallback : format
   }
 
+  // The theme has already expanded legacy %@ and %c tokens. Label-only
+  // menus may still show the actual first candidate in the text client.
+  struct Body {
+    private let visible: Bool
+
+    init(format: String, textAlpha: CGFloat) {
+      visible = textAlpha > 0 && CandidateLine.resolvedFormat(format).contains("[candidate]")
+    }
+
+    func displays(_ candidate: String, inlinePreview: String?) -> Bool {
+      !candidate.isEmpty && (visible || inlinePreview == candidate)
+    }
+  }
+
   static func ranges(of needle: String, in haystack: String) -> [Range<String.Index>] {
     var result: [Range<String.Index>] = []
     var searchStart = haystack.startIndex

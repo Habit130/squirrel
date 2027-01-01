@@ -8,7 +8,133 @@
 import Carbon
 import AppKit
 
+/// Keys whose physical releases are unavailable to IMK. A session can
+/// have a pending chord even when the engine's input string is empty.
+final class ChordReleases {
+  typealias Key = (code: UInt32, modifiers: UInt32)
+  private var keys: [Key] = []
+  private var checking = false
+  private var deferred: Timer?
+  private var fire: ((Timer) -> Void)?
+  private(set) var timer: Timer?
+  var pending: Bool { !keys.isEmpty }
+
+  // IMK can pump the run loop during a destination lookup. Let that
+  // operation consume the chord first. A still-current timer resumes
+  // on the main queue with the same identity and no additional timeout.
+  func checkingDestination(_ query: () -> String?) -> String? {
+    if checking { return query() }
+    checking = true
+    let bundle = query()
+    checking = false
+    if let deferred {
+      self.deferred = nil
+      retry(deferred)
+    }
+    return bundle
+  }
+
+  func add(_ code: UInt32, modifiers: UInt32, duration: TimeInterval, fire: @escaping (Timer) -> Void) {
+    guard !keys.contains(where: { $0.code == code }) else { return }
+    keys.append((code, modifiers | kReleaseMask.rawValue))
+    timer?.invalidate()
+    self.fire = fire
+    timer = Timer.scheduledTimer(withTimeInterval: duration > 0 ? duration : 0.1, repeats: false) { [weak self] timer in
+      self?.expire(timer)
+    }
+  }
+
+  func retry(_ timer: Timer) {
+    DispatchQueue.main.async { [weak self] in self?.expire(timer) }
+  }
+
+  private func expire(_ timer: Timer) {
+    guard timer === self.timer else { return }
+    if checking { deferred = timer } else { fire?(timer) }
+  }
+
+  @discardableResult
+  func take() -> [Key] {
+    timer?.invalidate()
+    timer = nil
+    deferred = nil
+    fire = nil
+    let releases = keys
+    keys.removeAll()
+    return releases
+  }
+}
+
 struct SquirrelKeycode {
+
+  static func isChordingKey(_ code: UInt32) -> Bool {
+    switch Int32(code) {
+    case XK_space...XK_asciitilde, XK_Control_L, XK_Control_R, XK_Alt_L, XK_Alt_R, XK_Shift_L, XK_Shift_R:
+      return true
+    default:
+      return false
+    }
+  }
+
+  static func returnsToVimCommandMode(_ code: UInt32, modifiers: UInt32) -> Bool {
+    code == XK_Escape || (modifiers & kControlMask.rawValue != 0 && (code == XK_c || code == XK_C || code == XK_bracketleft))
+  }
+
+  static func archiveOperation(for event: NSEvent) -> String {
+    if event.type == .flagsChanged {
+      return "flags"
+    }
+    if event.modifierFlags.contains(.command) {
+      return "command"
+    }
+    switch event.keyCode {
+    case 51:
+      return "backspace"
+    case 49:
+      return "space"
+    case 53:
+      return "escape"
+    case 18, 19, 20, 21, 23, 22, 26, 28, 25, 29:
+      return "number_select"
+    default:
+      return "key_update"
+    }
+  }
+
+  static func keyboardLayout(_ name: String?) -> String? {
+    guard let name, !name.isEmpty, name != "last" else { return nil }
+    if name == "default" { return "com.apple.keylayout.ABC" }
+    return name.hasPrefix("com.apple.keylayout.") ? name : "com.apple.keylayout.\(name)"
+  }
+
+  static func keyDown(_ event: NSEvent) -> (code: UInt32, modifiers: UInt32)? {
+    let modifiers = event.modifierFlags
+    guard !modifiers.contains(.command) else { return nil }
+    var characters = event.charactersIgnoringModifiers
+    let capitalModifiers = modifiers.isSubset(of: [.shift, .capsLock])
+    if let code = characters?.first,
+       (capitalModifiers && !code.isLetter) || (!capitalModifiers && !code.isASCII) {
+      characters = event.characters
+    }
+    guard let character = characters?.first else { return nil }
+    let code = osxKeycodeToRime(keycode: event.keyCode, keychar: character,
+                                shift: modifiers.contains(.shift), caps: modifiers.contains(.capsLock))
+    return code == 0 ? nil : (code, osxModifiersToRime(modifiers: modifiers))
+  }
+
+  static func modifierChanges(_ event: NSEvent, from last: NSEvent.ModifierFlags, send: (UInt32, UInt32) -> Void) {
+    var flags = osxModifiersToRime(modifiers: event.modifierFlags)
+    // Each changed modifier keeps its physical key. Remote-desktop keyCode 0 infers the left key.
+    let changes = ModifierPhysicalKeys.events(lastModifiers: last, modifiers: event.modifierFlags, eventKeyCode: event.keyCode)
+    for change in changes {
+      let code = osxKeycodeToRime(keycode: change.keyCode, keychar: nil, shift: false, caps: false)
+      if change.isCapsLock {
+        // Rime expects XK_Caps_Lock before the lock mask changes.
+        flags ^= kLockMask.rawValue
+      }
+      send(code, change.isRelease ? flags | kReleaseMask.rawValue : flags)
+    }
+  }
 
   static func osxModifiersToRime(modifiers: NSEvent.ModifierFlags) -> UInt32 {
     var ret: UInt32 = 0

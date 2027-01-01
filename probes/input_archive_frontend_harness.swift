@@ -17,6 +17,9 @@ final class RecordingTextClient: NSObject, IMKTextInput {
   /// Isolated timing harness only: runs at the marked-text call boundary so the
   /// checker can prove that no completed sample exists before that call returns.
   var markedTextBarrier: (() -> Void)?
+  var insertBarrier: (() -> Void)?
+  var bundleBarrier: (() -> Void)?
+  var markProvider: (() -> NSRange)?
 
   func reset() {
     inserts = []
@@ -28,6 +31,10 @@ final class RecordingTextClient: NSObject, IMKTextInput {
   func insertText(_ string: Any!, replacementRange: NSRange) {
     inserts.append(text(from: string))
     insertTicks.append(InputArchiveClock.now())
+    if let barrier = insertBarrier {
+      insertBarrier = nil
+      barrier()
+    }
   }
 
   func setMarkedText(_ string: Any!, selectionRange: NSRange, replacementRange: NSRange) {
@@ -40,7 +47,7 @@ final class RecordingTextClient: NSObject, IMKTextInput {
   }
 
   func selectedRange() -> NSRange { NSRange(location: 0, length: 0) }
-  func markedRange() -> NSRange { NSRange(location: NSNotFound, length: 0) }
+  func markedRange() -> NSRange { markProvider?() ?? NSRange(location: NSNotFound, length: 0) }
   func attributedSubstring(from range: NSRange) -> NSAttributedString! { nil }
   func characterIndex(for point: NSPoint) -> Int { 0 }
 
@@ -55,7 +62,13 @@ final class RecordingTextClient: NSObject, IMKTextInput {
 
   func validAttributesForMarkedText() -> [Any]! { [] }
   func overrideKeyboard(withKeyboardNamed keyboard: String!) {}
-  func bundleIdentifier() -> String! { bundle }
+  func bundleIdentifier() -> String! {
+    if let barrier = bundleBarrier {
+      bundleBarrier = nil
+      barrier()
+    }
+    return bundle
+  }
   func length() -> Int { 0 }
   func characterIndex(for point: NSPoint, tracking mappingMode: IMKLocationToOffsetMappingMode, inMarkedRange: UnsafeMutablePointer<ObjCBool>?) -> Int {
     NSNotFound
@@ -157,6 +170,11 @@ enum InputArchiveFrontendHarness {
       emit(arguments["report"])
       exit(failures.isEmpty ? 0 : 1)
     }
+    if scenario == "composition-callbacks" {
+      runCompositionCallbacks()
+      emit(arguments["report"])
+      exit(failures.isEmpty ? 0 : 1)
+    }
     if !bootstrap() {
       emit(arguments["report"])
       return
@@ -228,6 +246,664 @@ enum InputArchiveFrontendHarness {
     expect(FileManager.default.currentDirectoryPath == cwdAtStart, "working directory changed")
     emit(arguments["report"])
     exit(failures.isEmpty ? 0 : 1)
+  }
+
+  // No collector, global notification observers, real input-source change or
+  // input into an application. The runner creates a disposable dictionary.
+  static func runCompositionCallbacks() {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.prohibited)
+    let delegate = SquirrelApplicationDelegate()
+    app.delegate = delegate
+    delegate.panel = SquirrelPanel(position: .zero)
+    delegate.setupRime()
+    // Test dictionary deployment must not post system notifications.
+    delegate.rimeAPI.set_notification_handler(nil, nil)
+    delegate.startRime(fullCheck: true)
+    defer { delegate.applyGlobalLifecycle(.processExit) }
+    guard waitForRimeMaintenance(timeout: 30) else { return fail("test dictionary deployment failed") }
+    delegate.loadSettings()
+    let identifier = "org.rime.composition-probe"
+    let server = IMKServer(name: identifier, bundleIdentifier: identifier)
+    guard let first = SquirrelInputController(server: server, delegate: nil, client: nil),
+          let second = SquirrelInputController(server: server, delegate: nil, client: nil) else {
+      return fail("controller creation failed")
+    }
+    controller = first
+    let other = RecordingTextClient()
+    other.bundle = "org.rime.other"
+    first.activateServer(client)
+    type("ni")
+    let letter = keyEvent(keyCode: 4, characters: "h", flags: [])
+    client.bundleBarrier = { first.activateServer(client) }
+    expect(first.handle(letter, client: client), "repeat activation interrupted an ordinary key")
+    expect(first.compositionFinalizationState(rimeAvailable: true).pendingInput == "nih", "missing key after activation")
+    sendBackspace()
+    client.bundleBarrier = { second.activateServer(other) }
+    expect(!first.handle(letter, client: client), "the previous window consumed a key after losing focus")
+    expect(second.handle(letter, client: other), "new window rejected its first key")
+    let marks = client.marked.count + other.marked.count
+    var callbacks = 0
+    func attempt(_ target: SquirrelInputController, _ text: RecordingTextClient) {
+      callbacks += 1
+      if callbacks == 1 { delegate.finalizeStrandedComposition(inputSourceID: "com.apple.keylayout.ABC") }
+      target.activateServer(text)
+      expect(!target.handle(letter, client: text), "nested key consumed after switching away")
+    }
+    client.insertBarrier = { attempt(second, other) }
+    other.insertBarrier = { attempt(first, client) }
+    delegate.finalizeStrandedComposition(inputSourceID: "im.rime.inputmethod.Squirrel.Hant")
+    expect(client.inserts.isEmpty && other.inserts.isEmpty, "an internal mode switch committed text")
+    delegate.finalizeStrandedComposition(inputSourceID: "com.apple.keylayout.ABC")
+    expect(callbacks == 2 && client.inserts == ["ni"] && other.inserts == ["h"], "incorrect raw delivery")
+    expect(marks == client.marked.count + other.marked.count, "a stale mark was published")
+    for target in [first, second] {
+      let state = target.compositionFinalizationState(rimeAvailable: true)
+      expect(state.pendingInput?.isEmpty != false, "a composition was stranded")
+    }
+    first.activateServer(client)
+    type("ni")
+    client.insertBarrier = { first.commitComposition(client) }
+    first.commitComposition(client)
+    expect(client.inserts == ["ni", "ni"], "reentrant finalization duplicated or lost input")
+    checkClientReplacement(first, delegate: delegate)
+    checkRawDestination(first, delegate: delegate)
+    checkRefreshDuringLookup(first, second, other)
+    checkUntrackedFlag(first)
+    checkWindowReturn(first, second, other)
+    checkMenuPublication(first)
+    checkEmptyFinalization(first)
+    checkScrollOwnership(first)
+    checkModeWhileLookingUp(first)
+    checkNestedKeys(first)
+    checkBoundKeys(first)
+    checkKeysDuringTransfer(first, other)
+    checkSwitcher(first, other, delegate)
+    checkChordTransfer(first, other)
+    first.activateServer(client)
+    #if ROLLING_READER_PROBE
+    delegate.installRimeNotificationHandler()
+    checkRollingNotifications(first, second, other)
+    #endif
+  }
+
+  static func checkModeWhileLookingUp(_ first: SquirrelInputController) {
+    func request(_ enabled: Bool) {
+      NotificationCenter.default.post(name: .init("SquirrelSetASCIIModeNotification"), object: enabled)
+    }
+    for action in ["page", "key", "latest"] {
+      first.activateServer(client)
+      client.reset()
+      type("ni")
+      if action == "key" {
+        client.bundleBarrier = { type("h") }
+        request(true)
+      } else {
+        sendKey(125, "\u{f701}")
+        client.bundleBarrier = {
+          request(true)
+          if action == "latest" { request(false) }
+        }
+        _ = first.page(up: false)
+      }
+      first.commitComposition(client)
+      expect(client.inserts == [action == "key" ? "nih" : "ni"], "mode setting changed raw input")
+      type("h")
+      let pending = first.compositionFinalizationState(rimeAvailable: true).pendingInput
+      expect(pending == (action == "latest" ? "h" : ""), "lost mode setting during " + action)
+      request(false)
+      clearComposition()
+    }
+    client.reset()
+  }
+
+  static func checkNestedKeys(_ first: SquirrelInputController) {
+    first.activateServer(client)
+    client.reset()
+    type("ni")
+    let letter = keyEvent(keyCode: 4, characters: "h", flags: [])
+    client.bundleBarrier = {
+      let next = keyEvent(keyCode: 0, characters: "a", flags: [])
+      expect(first.handle(next, client: client), "nested key passed through")
+    }
+    expect(first.handle(letter, client: client), "earlier key passed through")
+    expect(first.compositionFinalizationState(rimeAvailable: true).pendingInput == "niha",
+           "same-window keys were reordered")
+    first.commitComposition(client)
+    expect(client.inserts == ["niha"], "ordered keys lost or repeated")
+
+    let bundle = client.bundle
+    for prefix in ["", "ni"] {
+      client.reset()
+      type(prefix)
+      client.bundle = "org.rime.rebound"
+      client.bundleBarrier = {
+        expect(first.handle(keyEvent(keyCode: 0, characters: "a", flags: []), client: client),
+               "nested key passed through on a reused proxy")
+      }
+      expect(first.handle(letter, client: client), "first key passed through on a reused proxy")
+      first.commitComposition(client)
+      expect(client.inserts == ["ha"], "a reused proxy reordered new keys or received old text")
+      client.bundle = bundle
+      first.activateServer(client)
+    }
+
+    client.reset()
+    type("ni")
+    client.bundleBarrier = {
+      first.commitComposition(client)
+      type("ni")
+    }
+    expect(!first.handle(letter, client: client), "old key entered a replacement spelling")
+    expect(first.compositionFinalizationState(rimeAvailable: true).pendingInput == "ni",
+           "identical replacement spelling was edited")
+    first.commitComposition(client)
+    expect(client.inserts == ["ni", "ni"], "incorrect recursive delivery")
+    client.reset()
+  }
+
+  static func checkBoundKeys(_ first: SquirrelInputController) {
+    let bundle = client.bundle
+    let letter = keyEvent(keyCode: 4, characters: "h", flags: [])
+    for switchAgain in [false, true] {
+      client.reset()
+      type("ni")
+      client.bundle = "org.rime.next"
+      client.bundleBarrier = {
+        first.activateServer(client)
+        if switchAgain {
+          client.bundle = "org.rime.another"
+          expect(first.handle(keyEvent(keyCode: 0, characters: "a", flags: []), client: client),
+                 "new app lost its letter")
+        }
+      }
+      expect(first.handle(letter, client: client) != switchAgain, "wrong binding for the first key")
+      first.commitComposition(client)
+      expect(client.inserts == [switchAgain ? "a" : "h"], "activation moved a key between apps")
+      client.bundle = bundle
+      first.activateServer(client)
+    }
+
+    for (code, text) in [(UInt16(49), " "), (18, "1"), (4, "h")] {
+      client.reset()
+      type("niha")
+      var marked = -1
+      var processed: Bool?
+      client.bundleBarrier = {
+        client.markedTextBarrier = {
+          marked = client.marked.count
+          client.bundle = "org.rime.another"
+        }
+        processed = first.handle(keyEvent(keyCode: code, characters: text, flags: []), client: client)
+      }
+      expect(first.handle(keyEvent(keyCode: 31, characters: "o", flags: []), client: client),
+             "earlier key was not processed")
+      expect(processed == false && client.inserts.isEmpty && marked == client.marked.count,
+             "a queued key sent text or a new mark to another app")
+      expect(first.compositionFinalizationState(rimeAvailable: true).pendingInput?.isEmpty == true,
+             "a queued key left an old spelling in a new app")
+      client.bundle = bundle
+      first.activateServer(client)
+    }
+    client.reset()
+  }
+
+  static func checkKeysDuringTransfer(_ first: SquirrelInputController, _ other: RecordingTextClient) {
+    let letter = keyEvent(keyCode: 4, characters: "h", flags: [])
+    let next = keyEvent(keyCode: 0, characters: "a", flags: [])
+    func pending() -> String? { first.compositionFinalizationState(rimeAvailable: true).pendingInput }
+    for action in ["lookup", "insert", "outgoing", "replace", "deactivate", "reopen"] {
+      first.activateServer(client)
+      client.reset()
+      other.reset()
+      type("ni")
+      var nested: Bool?
+      let newKey = { nested = first.handle(next, client: other) }
+      let oldKey = { nested = first.handle(next, client: client) }
+      switch action {
+      case "lookup": other.bundleBarrier = newKey
+      case "insert": client.insertBarrier = newKey
+      case "outgoing": client.bundleBarrier = newKey
+      case "reopen": client.insertBarrier = oldKey
+      default: client.bundleBarrier = oldKey
+      }
+      if action == "deactivate" || action == "reopen" {
+        first.deactivateServer(client)
+        if action == "reopen" {
+          expect(nested == true && pending() == "a", "new input after raw delivery was lost")
+          first.commitComposition(client)
+          expect(client.inserts == ["ni", "a"], "new spelling was not independent")
+        } else {
+          let state = first.compositionFinalizationState(rimeAvailable: true)
+          expect(nested == false && !state.hasClient && pending()?.isEmpty == true && client.inserts == ["ni"],
+                 "a callback edited the spelling during deactivation")
+          expect(NSApp.squirrelAppDelegate.panel?.inputController !== first, "closing window kept its panel")
+        }
+      } else {
+        let consumed = first.handle(letter, client: other)
+        let expected = action == "replace" ? "h" : "ha"
+        expect(consumed && nested == (action != "replace") && pending() == expected, "key order during " + action)
+        first.commitComposition(other)
+        expect(client.inserts == ["ni"] && other.inserts == [expected], "wrong transfer during " + action)
+      }
+    }
+    client.reset()
+    other.reset()
+  }
+
+  static func checkSwitcher(_ first: SquirrelInputController, _ other: RecordingTextClient,
+                            _ delegate: SquirrelApplicationDelegate) {
+    let bundle = client.bundle
+    for action in ["commit", "deactivate", "replace", "switch", "rebound", "missing", "empty", "escape", "toggle"] {
+      client.bundle = bundle
+      first.activateServer(client)
+      client.reset()
+      other.reset()
+      if action != "empty" { type("ni") }
+      sendKey(118, "\u{f707}")
+      expect(first.currentOperationSchema() == ".default" &&
+             first.compositionFinalizationState(rimeAvailable: true).pendingInput == "",
+             "test menu did not conceal the spelling")
+      let marks = client.marked.count
+      switch action {
+      case "toggle":
+        client.bundleBarrier = {
+          NotificationCenter.default.post(name: .init("SquirrelSetASCIIModeNotification"), object: false)
+        }
+        first.deactivateServer(client)
+        expect(!first.compositionFinalizationState(rimeAvailable: true).hasClient, "mode change prevented deactivation")
+      case "deactivate": first.deactivateServer(client)
+      case "switch": delegate.finalizeStrandedComposition(inputSourceID: "com.apple.keylayout.ABC")
+      case "rebound", "replace", "missing":
+        if action == "rebound" { client.bundle = "org.rime.new" }
+        if action == "missing" { first.archiveSetClientForFixture(nil) }
+        let next = action == "rebound" ? client : other
+        first.activateServer(next)
+        _ = first.handle(keyEvent(keyCode: 53, characters: "\u{1b}", flags: []), client: next)
+      default:
+        if action == "escape" {
+          clearComposition()
+          expect(first.compositionFinalizationState(rimeAvailable: true).pendingInput == "ni",
+                 "closing the menu normally lost its original spelling")
+        }
+        first.commitComposition(client)
+      }
+      if action == "empty" {
+        expect(client.marked.count > marks && client.marked.last == "", "empty switcher left a mark")
+      }
+      let deliver = !["missing", "rebound", "empty"].contains(action)
+      expect(client.inserts == (deliver ? ["ni"] : []) && other.inserts.isEmpty,
+             "switcher misdirected text on " + action)
+      expect(first.currentOperationSchema() == "luna_pinyin" &&
+             first.compositionFinalizationState(rimeAvailable: true).pendingInput == "",
+             "switcher left hidden input on " + action)
+    }
+    client.reset()
+  }
+
+  static func checkEmptyFinalization(_ first: SquirrelInputController) {
+    first.activateServer(client)
+    guard let panel = NSApp.squirrelAppDelegate.panel else { return fail("missing panel") }
+    func reveal(_ spelling: String) {
+      type(spelling)
+      sendKey(125, "\u{f701}")
+    }
+    for replace in [false, true] {
+      client.reset()
+      reveal("ni")
+      expect(!panel.fixtureCandidates.isEmpty, "missing page before cancellation")
+      client.markedTextBarrier = {
+        first.commitComposition(client)
+        if replace { reveal("hao") }
+      }
+      clearComposition()
+      expect(client.markedTextBarrier == nil && client.inserts.isEmpty, "empty callback delivered text")
+      expect(panel.fixtureCandidates.isEmpty != replace && panel.contentView?.isHidden == !replace,
+             "empty callback left the wrong page visible")
+      if replace { clearComposition() } else { expect(panel.fixturePreedit.isEmpty, "stale spelling") }
+    }
+    client.reset()
+  }
+
+  static func checkScrollOwnership(_ first: SquirrelInputController) {
+    first.activateServer(client)
+    type("ni")
+    sendKey(125, "\u{f701}")
+    guard let panel = NSApp.squirrelAppDelegate.panel else { return fail("missing panel") }
+    func scroll(_ phase: CGScrollPhase, _ amount: Int32 = 0) {
+      guard let wheel = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                                wheel1: amount, wheel2: 0, wheel3: 0) else { return fail("missing scroll") }
+      wheel.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(phase.rawValue))
+      if let event = NSEvent(cgEvent: wheel) { panel.sendEvent(event) }
+    }
+    expect(panel.fixturePage == 0 && !panel.fixtureLastPage, "fixture has no second page")
+    scroll(.began)
+    sendKey(125, "\u{f701}")
+    scroll(.changed, -32)
+    scroll(.ended)
+    expect(panel.fixturePage == 0, "old gesture paged a new menu")
+    scroll(.began)
+    scroll(.changed, -32)
+    scroll(.ended)
+    expect(panel.fixturePage == 1, "new gesture did not page")
+    clearComposition()
+    client.reset()
+  }
+
+  static func checkMenuPublication(_ first: SquirrelInputController) {
+    first.activateServer(client)
+    client.reset()
+    type("ni")
+    sendKey(125, "\u{f701}")
+    let panel = NSApp.squirrelAppDelegate.panel
+    expect(panel?.published != nil, "expected a selectable page")
+    var interrupted = false
+    client.markedTextBarrier = {
+      interrupted = true
+      expect(panel?.published == nil && !first.selectCandidate(0), "old menu could select on a new spelling")
+    }
+    type("h")
+    expect(interrupted && client.inserts.isEmpty &&
+           first.compositionFinalizationState(rimeAvailable: true).pendingInput == "nih",
+           "reentrant selection changed the spelling")
+    client.markedTextBarrier = nil
+    clearComposition()
+    type("ni")
+    sendKey(125, "\u{f701}")
+    let bundle = client.bundle
+    var marks = -1
+    client.insertBarrier = {
+      marks = client.marked.count
+      client.bundle = "org.rime.rebound"
+    }
+    expect(first.selectCandidate(0) && client.inserts.count == 1, "new menu did not accept a selection")
+    expect(marks == client.marked.count, "a complete insertion cleared the new app's mark")
+    client.insertBarrier = nil
+    client.bundle = bundle
+    client.reset()
+  }
+
+  static func checkWindowReturn(_ first: SquirrelInputController, _ second: SquirrelInputController,
+                                _ other: RecordingTextClient) {
+    let original = client.bundle
+    client.bundle = "org.rime.floating"
+    for escape in [true, false] {
+      first.activateServer(client)
+      client.reset()
+      type("n")
+      expect(client.marked.last == "　", "missing floating placeholder")
+      second.activateServer(other)
+      if escape { clearComposition() } else { sendBackspace() }
+      expect(client.marked.last == "" && client.inserts.isEmpty, "a cancelled composition left a placeholder")
+    }
+    client.bundle = original
+    first.activateServer(client)
+    type("ni")
+    second.activateServer(other)
+    let letter = keyEvent(keyCode: 4, characters: "h", flags: [])
+    expect(second.handle(letter, client: other), "missing next window's input")
+    client.bundleBarrier = {
+      let flag = NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: .function, timestamp: 0,
+                                  windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "",
+                                  isARepeat: false, keyCode: 63)!
+      _ = first.handle(flag, client: client)
+    }
+    first.deactivateServer(client)
+    expect(client.inserts == ["ni"] && NSApp.squirrelAppDelegate.panel?.inputController === second,
+           "late modifier stole the next window's menu")
+    second.deactivateServer(other)
+    client.reset()
+  }
+
+  static func checkChordTransfer(_ first: SquirrelInputController, _ other: RecordingTextClient) {
+    first.activateServer(client)
+    expect(first.archiveSelectSchema("other_schema"), "missing test chord schema")
+    defer { expect(first.archiveSelectSchema("luna_pinyin"), "could not restore pinyin") }
+    // Closing the switcher during raw delivery does not publish a new
+    // page. Its cached schema must not swallow the next chord's release.
+    sendKey(118, "\u{f707}")
+    first.commitComposition(client)
+    sendKey(0, "a")
+    sendKey(11, "b")
+    first.commitComposition(client)
+    expect(client.inserts == ["i"], "a closed switcher split the next chord")
+    let key = keyEvent(keyCode: 11, characters: "b", flags: [])
+    for action in ["replace", "deactivate", "missing", "rebound", "toggle", "toggleDeactivate", "duringLookup"] {
+      client.reset()
+      other.reset()
+      first.activateServer(client)
+      sendKey(0, "a")
+      let bundle = client.bundle
+      if action.hasPrefix("toggle") {
+        sendKey(118, "\u{f707}")
+        expect(first.currentOperationSchema() == ".default", "missing switcher over chord")
+        NotificationCenter.default.post(name: .init("SquirrelSetASCIIModeNotification"), object: false)
+      }
+      if action == "duringLookup" {
+        client.bundleBarrier = {
+          NotificationCenter.default.post(name: .init("SquirrelSetASCIIModeNotification"), object: false)
+        }
+      }
+      if action == "deactivate" || action == "toggleDeactivate" { first.deactivateServer(client) }
+      if action == "missing" { first.archiveSetClientForFixture(nil) }
+      if action == "rebound" { client.bundle = "org.rime.changed" }
+      let next = action == "rebound" ? client : other
+      expect(first.handle(key, client: next), "next client lost its chord on " + action)
+      first.commitComposition(next)
+      expect(next.inserts == ["h"], "shared a chord with the previous client on " + action)
+      if next !== client {
+        expect(client.inserts == (action == "missing" ? [] : ["n"]), "old chord misdirected on " + action)
+      }
+      client.bundle = bundle
+    }
+    // IMK can pump the main run loop while resolving a client. Exercise
+    // both directions of overlap with the test schema's release timer.
+    for reverse in [false, true] {
+      first.activateServer(client)
+      client.reset()
+      sendKey(0, "a")
+      let repeatKey = keyEvent(keyCode: 0, characters: "a", flags: [])
+      var consumed = false
+      if reverse {
+        client.bundleBarrier = { consumed = first.handle(repeatKey, client: client) }
+      } else {
+        client.bundleBarrier = { RunLoop.main.run(until: Date().addingTimeInterval(0.25)) }
+        consumed = first.handle(key, client: client)
+      }
+      let spelling = reverse ? "n" : "i"
+      let end = Date().addingTimeInterval(3)
+      func pending() -> String? { first.compositionFinalizationState(rimeAvailable: true).pendingInput }
+      while pending()?.isEmpty == true && Date() < end {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+      }
+      client.bundleBarrier = nil
+      expect(consumed && pending() == spelling, "interrupted chord did not finish independently")
+      first.commitComposition(client)
+      expect(client.inserts == [spelling], "interrupted chord delivered twice or lost")
+    }
+    client.reset()
+  }
+
+  static func checkUntrackedFlag(_ first: SquirrelInputController) {
+    func flag(_ modifiers: NSEvent.ModifierFlags) {
+      let event = NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: modifiers, timestamp: 0,
+                                   windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "",
+                                   isARepeat: false, keyCode: 63)!
+      _ = first.handle(event, client: client)
+    }
+    for (action, functionKey) in [("key", false), ("commit", false), ("deactivate", false),
+                                  ("key", true), ("commit", true), ("deactivate", true)] {
+      client.reset()
+      first.activateServer(client)
+      flag([])
+      type("ni")
+      client.bundleBarrier = {
+        if functionKey {
+          let event = keyEvent(keyCode: 122, characters: "\u{f704}", flags: [])
+          expect(!first.handle(event, client: client), "unbound F1 was consumed")
+        } else {
+          flag(.function)
+        }
+      }
+      if action == "key" {
+        expect(first.handle(keyEvent(keyCode: 4, characters: "h", flags: []), client: client),
+               "a modifier-only redraw interrupted the key")
+      }
+      if action == "deactivate" { first.deactivateServer(client) } else { first.commitComposition(client) }
+      let state = first.compositionFinalizationState(rimeAvailable: true)
+      expect(client.inserts == [action == "key" ? "nih" : "ni"] && state.pendingInput?.isEmpty == true,
+             "untracked modifier interrupted " + action)
+      if action == "deactivate" { expect(!state.hasClient, "modifier-only callback reactivated a closing client") }
+    }
+    client.reset()
+  }
+
+  static func checkRefreshDuringLookup(_ first: SquirrelInputController, _ second: SquirrelInputController,
+                                       _ other: RecordingTextClient) {
+    func refresh() {
+      NotificationCenter.default.post(name: .init("SquirrelSetASCIIModeNotification"), object: false)
+    }
+    func pending() -> String? { first.compositionFinalizationState(rimeAvailable: true).pendingInput }
+    client.reset()
+    first.activateServer(client)
+    type("ni")
+    client.bundleBarrier = refresh
+    expect(first.handle(keyEvent(keyCode: 4, characters: "h", flags: []), client: client) && pending() == "nih",
+           "a UI refresh interrupted the next key")
+    client.bundleBarrier = refresh
+    first.deactivateServer(client)
+    expect(client.inserts == ["nih"] && pending()?.isEmpty == true, "a UI refresh lost the spelling on deactivation")
+    first.activateServer(client)
+    client.reset()
+    other.reset()
+    type("ni")
+    client.bundleBarrier = { second.activateServer(other) }
+    first.commitComposition(client)
+    expect(client.inserts == ["ni"] && pending()?.isEmpty == true && other.inserts.isEmpty,
+           "changing focus swallowed an explicit raw commit")
+    first.activateServer(client)
+    client.reset()
+    type("ni")
+    client.bundleBarrier = {
+      first.commitComposition(client)
+      type("ni")
+    }
+    first.commitComposition(client)
+    expect(client.inserts == ["ni"] && pending() == "ni", "raw commit consumed an identical new spelling")
+    first.commitComposition(client)
+    expect(client.inserts == ["ni", "ni"], "identical spellings did not commit separately")
+    let original = client.bundle
+    for action in ["select", "page", "caret"] {
+      client.bundle = original
+      client.reset()
+      type("nihao")
+      // Explicit navigation makes the menu accessible in rolling mode.
+      sendKey(125, "\u{f701}")
+      let marks = client.marked.count
+      client.bundle = "org.rime.unrelated"
+      switch action {
+      case "select": _ = first.selectCandidate(0)
+      case "page": _ = first.page(up: false)
+      default: _ = first.moveCaret(forward: true)
+      }
+      expect(client.inserts.isEmpty && client.marked.count == marks, "stale panel wrote to a rebound proxy on " + action)
+      expect(pending()?.isEmpty == true, "old spelling survived a panel action on a rebound proxy")
+      first.commitComposition(client)
+    }
+    client.bundle = original
+    client.reset()
+  }
+
+  static func checkRawDestination(_ first: SquirrelInputController, delegate: SquirrelApplicationDelegate) {
+    let original = client.bundle
+    let other = RecordingTextClient()
+    for action in ["deactivate", "commit", "replace", "switch"] {
+      client.reset()
+      client.bundle = original
+      first.activateServer(client)
+      type("ni")
+      client.bundle = "org.rime.rebound"
+      switch action {
+      case "deactivate": first.deactivateServer(client)
+      case "commit": first.commitComposition(client)
+      case "replace": first.activateServer(other)
+      default: delegate.finalizeStrandedComposition(inputSourceID: "com.apple.keylayout.ABC")
+      }
+      expect(client.inserts.isEmpty && other.inserts.isEmpty, "old proxy received raw text on " + action)
+      expect(first.compositionFinalizationState(rimeAvailable: true).pendingInput?.isEmpty == true,
+             "old spelling survived " + action)
+    }
+    client.bundle = original
+    first.activateServer(client)
+    client.reset()
+    type("nihao")
+    first.archiveSetClientForFixture(nil)
+    expect(first.handle(keyEvent(keyCode: 49, characters: " ", flags: []), client: nil),
+           "missing client leaked the confirmation key")
+    expect(client.inserts.isEmpty && first.compositionFinalizationState(rimeAvailable: true).pendingInput?.isEmpty == true,
+           "missing client did not finish cleanly")
+    first.activateServer(client)
+    type("ni")
+    client.bundleBarrier = {
+      first.commitComposition(client)
+      type("hao")
+    }
+    first.commitComposition(client)
+    expect(client.inserts == ["ni"] && first.compositionFinalizationState(rimeAvailable: true).pendingInput == "hao",
+           "a reentrant destination check overwrote the new composition")
+    client.bundleBarrier = nil
+    first.commitComposition(client)
+    expect(client.inserts == ["ni", "hao"], "raw text was not delivered once per spelling")
+    client.reset()
+  }
+
+  // IMK may reuse a controller without first deactivating the old client.
+  // Keep the Rime session, while giving each client only its own spelling.
+  static func checkClientReplacement(_ first: SquirrelInputController, delegate: SquirrelApplicationDelegate) {
+    let letter = keyEvent(keyCode: 4, characters: "h", flags: [])
+    let shortcut = keyEvent(keyCode: 8, characters: "c", flags: .command)
+    func pending() -> String? { first.compositionFinalizationState(rimeAvailable: true).pendingInput }
+    for bundle in [client.bundle, "org.rime.reused"] {
+      let next = RecordingTextClient()
+      next.bundle = bundle
+      client.reset()
+      first.activateServer(client)
+      type("ni")
+      if bundle != client.bundle { client.insertBarrier = { first.deactivateServer(client) } }
+      expect(first.handle(letter, client: next), "replacement client lost its letter")
+      expect(client.inserts == ["ni"] && next.inserts.isEmpty && pending() == "h", "inherited another client's input")
+      first.commitComposition(client)
+      first.deactivateServer(client)
+      expect(pending() == "h", "late old callback closed the new spelling")
+      first.commitComposition(next)
+      expect(client.inserts == ["ni"] && next.inserts == ["h"], "delivered raw input to the wrong client")
+
+      first.activateServer(client)
+      type("ni")
+      expect(!first.handle(shortcut, client: next), "client transfer consumed Command")
+      delegate.finalizeStrandedComposition(inputSourceID: "com.apple.keylayout.ABC")
+      expect(client.inserts == ["ni", "ni"] && next.inserts == ["h"], "shortcut transferred old text to a new client")
+    }
+    let next = RecordingTextClient()
+    next.bundle = "org.rime.reactivated"
+    next.bundleBarrier = { first.activateServer(next) }
+    expect(first.handle(letter, client: next) && pending() == "h", "nested activation lost the first key after reuse")
+    first.deactivateServer(next)
+    expect(next.inserts == ["h"], "first key was not delivered once")
+    let flags = NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: .option, timestamp: 0,
+                                windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "",
+                                isARepeat: false, keyCode: 58)!
+    client.bundleBarrier = { first.activateServer(client) }
+    expect(!first.handle(flags, client: client) && first.handle(flags, client: client),
+           "nested activation skipped a modifier change after reuse")
+    client.reset()
+    type("ni")
+    let original = client.bundle
+    client.bundle = "org.rime.rebound"
+    expect(!first.handle(shortcut, client: client), "rebound proxy consumed a shortcut")
+    expect(pending()?.isEmpty == true && client.inserts.isEmpty, "rebound proxy inherited old input")
+    first.deactivateServer(client)
+    client.bundle = original
   }
 
   static func bootstrap() -> Bool {
