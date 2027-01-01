@@ -71,7 +71,7 @@ final class SquirrelInputController: IMKInputController {
     }, active: {
       let target = composition
       return stillActive(target) ? target : nil
-    }) { [self] in
+    }, recheck: applyClientAppOptions) { [self] in
       process(event, generation: generation, resuming: resuming)
     }
   }
@@ -140,6 +140,7 @@ final class SquirrelInputController: IMKInputController {
   override func activateServer(_ sender: Any!) {
     let resuming = Self.activeController !== self
     guard NSApp.squirrelAppDelegate.acceptsInput, beginRollingEvent(for: sender), applyClientAppOptions() else { return }
+    if session != 0 { dispatch.bind(to: composition) }
     activationRevision &+= 1
     if let keyboardLayout = SquirrelKeycode.keyboardLayout(NSApp.squirrelAppDelegate.config?.getString("keyboard_layout")) {
       let target = composition
@@ -893,16 +894,17 @@ private extension SquirrelInputController {
   }
 
   func applyClientAppOptions() -> Bool {
-    // Query only once on the event path, including session recreation.
-    // The remote client may have transferred focus or shut down Rime.
+    // A normal event queries once. A queued key also checks the proxy
+    // again after the preceding key had a chance to call the client.
     var target = composition
     // Without a client there was no retarget. Let the engine consume
     // the key and report an unavailable insertion in its original segment.
     guard let client else { return stillActive(target) }
     let incomingBundle = chord.checkingDestination { client.bundleIdentifier() }
     let identity = resolvedApp(incomingBundle)
-    // The first key can itself finish activation, including after reuse.
-    // The client, session and composition revision must still match.
+    // A nested activation may already have discarded the old app's
+    // spelling. Only adopt the exact binding confirmed for this key.
+    if !identity.appChanged, dispatch.confirmedHandoff(from: target, to: composition) { target = composition }
     if !identity.appChanged { target.application = identity.name }
     guard stillActive(target) else { return false }
     if !identity.appChanged, appliedAppOptions != nil, session != 0 {

@@ -268,12 +268,16 @@ enum RollingCommitProbe {
       for mask in 0..<(1 << length) {
         active = original
         var order: [Int] = []
+        var rechecks = 0
         func enter(_ index: Int) {
           let consumed = (mask & (1 << index)) != 0
           let handled = queue.handle(for: client, check: {
             if index + 1 < length { enter(index + 1) }
             return true
-          }, active: { active }) {
+          }, active: { active }, recheck: {
+            rechecks += 1
+            return true
+          }) {
             order.append(index)
             active = CompositionPresentation(revision: UInt(index + 2), session: 12, client: client, application: "A")
             return consumed
@@ -281,7 +285,7 @@ enum RollingCommitProbe {
           precondition(handled == consumed)
         }
         enter(0)
-        precondition(order == Array(0..<length))
+        precondition(order == Array(0..<length) && rechecks == length - 1)
       }
     }
 
@@ -294,16 +298,16 @@ enum RollingCommitProbe {
       active = original
       var order: [Int] = []
       let first = queue.handle(for: client, check: {
-        let second = queue.handle(for: client, check: { true }, active: { active }) {
+        let second = queue.handle(for: client, check: { true }, active: { active }, recheck: { true }) {
           preconditionFailure("a bound key reached another destination")
         }
         precondition(!second)
         return true
-      }, active: { active }) {
+      }, active: { active }, recheck: { true }) {
         order.append(1)
         active = replacement
         if let replacement {
-          let third = queue.handle(for: replacement.client, check: { true }, active: { active }) {
+          let third = queue.handle(for: replacement.client, check: { true }, active: { active }, recheck: { true }) {
             order.append(3)
             return true
           }
@@ -315,11 +319,20 @@ enum RollingCommitProbe {
     }
 
     active = original
+    let earlier = queue.handle(for: client, check: {
+      let later = queue.handle(for: client, check: { true }, active: { active }, recheck: { false }) {
+        preconditionFailure("queued key ran after a failed application check")
+      }
+      precondition(!later)
+      return true
+    }, active: { active }, recheck: { true }) { true }
+    precondition(earlier)
+
     for cancelAll in [false, true] {
       let result = queue.handle(for: client, check: {
         if cancelAll { queue.cancel() } else { queue.cancel { $0 == other } }
         return true
-      }, active: { active }) {
+      }, active: { active }, recheck: { true }) {
         precondition(!cancelAll)
         return true
       }

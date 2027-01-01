@@ -46,8 +46,29 @@ final class KeyDispatch {
     }
   }
 
-  func handle(for client: ObjectIdentifier?, check: () -> Bool,
-              active: () -> CompositionPresentation?, perform: @escaping () -> Bool) -> Bool {
+  // An activation can resolve the app while the original key's lookup
+  // is still on the stack. Never reassign a confirmed key, even if the
+  // same client proxy switches back to the first app later.
+  func bind(to target: CompositionPresentation) {
+    waiting.removeAll { key in
+      guard key.client == target.client else { return false }
+      if let bound = key.destination {
+        guard !bound.sameDestination(as: target) else { return false }
+        key.result = false
+        return true
+      }
+      key.destination = target
+      return false
+    }
+  }
+
+  func confirmedHandoff(from old: CompositionPresentation, to target: CompositionPresentation) -> Bool {
+    old.session == target.session && old.client == target.client && old.application != target.application &&
+      waiting.contains { $0.destination == target }
+  }
+
+  func handle(for client: ObjectIdentifier?, check: () -> Bool, active: () -> CompositionPresentation?,
+              recheck: () -> Bool, perform: @escaping () -> Bool) -> Bool {
     let key = Entry(client, perform: perform)
     waiting.append(key)
     let valid = check()
@@ -57,18 +78,26 @@ final class KeyDispatch {
       return false
     }
 
-    // Even the same proxy can now represent another app. The first
-    // successful lookup binds all pending keys for this client once.
-    // A later lookup must never transfer an already bound key.
-    for entry in waiting where entry.client == client && entry.destination == nil {
-      entry.destination = target
-    }
-    while key.result == nil && !waiting.isEmpty {
+    bind(to: target)
+    var processed = false
+    while key.result == nil, let next = waiting.first {
+      if processed {
+        // The preceding key may have crossed an IMK callback. Keep the
+        // next key queued during the lookup, which can itself receive
+        // another key and drain this queue in the original order.
+        let valid = recheck()
+        if next.result != nil { continue }
+        guard valid else {
+          cancel { $0 == next.client }
+          break
+        }
+      }
       // Detach before calling the engine. A marked-text callback may
       // synchronously drain the remaining keys before this call returns.
-      let next = waiting.removeFirst()
+      waiting.removeFirst()
       if let destination = next.destination, let current = active(), destination.sameDestination(as: current) {
         next.result = next.perform()
+        processed = true
       } else {
         next.result = false
       }

@@ -315,6 +315,7 @@ enum InputArchiveFrontendHarness {
     checkScrollOwnership(first)
     checkModeWhileLookingUp(first)
     checkNestedKeys(first)
+    checkBoundKeys(first)
     checkKeysDuringTransfer(first, other)
     checkSwitcher(first, other, delegate)
     checkChordTransfer(first, other)
@@ -397,6 +398,52 @@ enum InputArchiveFrontendHarness {
            "identical replacement spelling was edited")
     first.commitComposition(client)
     expect(client.inserts == ["ni", "ni"], "incorrect recursive delivery")
+    client.reset()
+  }
+
+  static func checkBoundKeys(_ first: SquirrelInputController) {
+    let bundle = client.bundle
+    let letter = keyEvent(keyCode: 4, characters: "h", flags: [])
+    for switchAgain in [false, true] {
+      client.reset()
+      type("ni")
+      client.bundle = "org.rime.next"
+      client.bundleBarrier = {
+        first.activateServer(client)
+        if switchAgain {
+          client.bundle = "org.rime.another"
+          expect(first.handle(keyEvent(keyCode: 0, characters: "a", flags: []), client: client),
+                 "new app lost its letter")
+        }
+      }
+      expect(first.handle(letter, client: client) != switchAgain, "wrong binding for the first key")
+      first.commitComposition(client)
+      expect(client.inserts == [switchAgain ? "a" : "h"], "activation moved a key between apps")
+      client.bundle = bundle
+      first.activateServer(client)
+    }
+
+    for (code, text) in [(UInt16(49), " "), (18, "1"), (4, "h")] {
+      client.reset()
+      type("niha")
+      var marked = -1
+      var processed: Bool?
+      client.bundleBarrier = {
+        client.markedTextBarrier = {
+          marked = client.marked.count
+          client.bundle = "org.rime.another"
+        }
+        processed = first.handle(keyEvent(keyCode: code, characters: text, flags: []), client: client)
+      }
+      expect(first.handle(keyEvent(keyCode: 31, characters: "o", flags: []), client: client),
+             "earlier key was not processed")
+      expect(processed == false && client.inserts.isEmpty && marked == client.marked.count,
+             "a queued key sent text or a new mark to another app")
+      expect(first.compositionFinalizationState(rimeAvailable: true).pendingInput?.isEmpty == true,
+             "a queued key left an old spelling in a new app")
+      client.bundle = bundle
+      first.activateServer(client)
+    }
     client.reset()
   }
 
