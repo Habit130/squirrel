@@ -41,7 +41,10 @@ next letter collapses it again.
 
 Fewer words go by themselves. The rest needs one Space or a punctuation mark
 for the whole line, with the choices in view. Nothing goes in a new dictionary
-until words have been chosen.
+until words have been chosen. Only a choice of the word itself counts. Rime
+does not count the words inside a line that is confirmed as a whole, and an
+automatic commit teaches nothing, so a new word starts to go by itself after it
+has been chosen on its own.
 
 A pause inside a word can still send its first part when that part is certain
 by itself, such as a long stop at `qufu` by someone who often writes 屈服. The
